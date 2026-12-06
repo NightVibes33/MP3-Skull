@@ -1,6 +1,6 @@
 # MP3 Skull
 
-MP3 Skull is a standalone iOS app for bringing local audio into your device’s music library. Select tracks from Files, edit their tags, and organize them into playlists.
+MP3 Skull is a standalone iOS app for bringing local audio into your Apple Music library. Select tracks from Files, edit their tags, and organize them into playlists.
 
 [Download MP3 Skull 2.5 Preview](https://github.com/NightVibes33/MP3-Skull/releases/tag/v2.5-mp3-skull) · [Report an issue](https://github.com/NightVibes33/MP3-Skull/issues/new)
 
