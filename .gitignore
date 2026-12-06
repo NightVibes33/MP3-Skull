@@ -1,0 +1,8 @@
+.DS_Store
+*.ipa
+*.mobiledevicepairing
+*.mobileprovision
+*.p12
+*.pem
+.env
+.env.*

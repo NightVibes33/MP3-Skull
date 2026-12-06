@@ -1,0 +1,35 @@
+name: Publish existing MP3 Skull IPA
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/publish-existing.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: mp3-skull-publish-existing
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and publish the original IPA
+        run: |
+          set -euo pipefail
+          TAG=v2.5-mp3-skull
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release refused: this tag already has a release."
+            exit 1
+          fi
+          stage=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 2 --max-time 55 'https://nightly.link/NightVibes33/Test/actions/artifacts/15227736996.zip' -o "$stage/artifact.zip"
+          echo "41a5986880084a7cb486d7ff067aa157b5e5b526248369f1bdf13d5a61588fc3  $stage/artifact.zip" | sha256sum -c -
+          unzip -j "$stage/artifact.zip" 'byetunes-standalone/dist/MP3-Skull-unsigned.ipa' 'byetunes-standalone/dist/SHA256SUMS' -d "$stage"
+          (cd "$stage" && sha256sum -c SHA256SUMS)
+          unzip -tq "$stage/MP3-Skull-unsigned.ipa"
+          gh release create "$TAG" "$stage/MP3-Skull-unsigned.ipa" "$stage/SHA256SUMS" \
+            --target "$GITHUB_SHA" --title 'MP3 Skull 2.5' --prerelease --notes-file RELEASE-NOTES.md
