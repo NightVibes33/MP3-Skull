@@ -53,4 +53,6 @@ For release downloads, check the IPA against the attached `SHA256SUMS` file. On 
 
 Include the MP3 Skull build, iOS version, device model, how you installed it, and what you expected to happen. For pairing or import problems, note which step failed and whether one local track works. Redact device identifiers and account details; never attach pairing files or signing credentials.
 
-See [Third-party notices](ThirdPartyNotices/) for source attribution and licenses.
+## License
+
+Original project code is licensed under [GPLv3](LICENSE). Third-party components retain their own licenses. See [licensing details](LICENSING.md) and [third-party notices](ThirdPartyNotices/).
