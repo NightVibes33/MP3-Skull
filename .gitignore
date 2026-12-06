@@ -6,3 +6,9 @@
 *.pem
 .env
 .env.*
+.venv/
+*.key
+*.p8
+*.cer
+*.xcuserstate
+xcuserdata/

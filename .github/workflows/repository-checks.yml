@@ -1,0 +1,33 @@
+name: Repository checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  source-hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check shell syntax and reject private files
+        run: |
+          set -euo pipefail
+          git ls-files -z '*.sh' | xargs -0 -r -n1 bash -n
+          python3 - <<'PY'
+          import ast, subprocess
+          from pathlib import Path
+          unsafe_suffixes = {'.ipa', '.mobiledevicepairing', '.mobileprovision', '.p8', '.p12', '.pem', '.key'}
+          for name in subprocess.check_output(['git', 'ls-files', '-z']).decode().split('\0'):
+              if not name:
+                  continue
+              path = Path(name)
+              lower = path.name.lower()
+              if path.suffix.lower() in unsafe_suffixes or lower == '.env' or lower.startswith('.env.'):
+                  raise SystemExit(f'Unexpected tracked private or release file: {path}')
+              if path.suffix == '.py':
+                  ast.parse(path.read_bytes(), filename=name)
+          PY

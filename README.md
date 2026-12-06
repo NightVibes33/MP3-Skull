@@ -1,33 +1,58 @@
 # MP3 Skull
 
-Standalone iOS music library manager. Import local audio from Files, edit metadata, and manage playlists.
+MP3 Skull is a standalone iOS app for bringing local audio into your device’s music library. Select tracks from Files, edit their tags, and organize them into playlists.
 
-This independent build packages the music app without the Filza file manager. It includes a device-pairing screen, library backup and repair tools, and support for an MP3 Skull shortcut. It does not use the official ByeTunes download or metadata backend.
+[Download MP3 Skull 2.5 Preview](https://github.com/NightVibes33/MP3-Skull/releases/tag/v2.5-mp3-skull) · [Report an issue](https://github.com/NightVibes33/MP3-Skull/issues/new)
 
-## Download
+## What you can do
 
-Get the unsigned IPA and checksum from [GitHub Releases](https://github.com/NightVibes33/MP3-Skull/releases).
+- Import local tracks from the Files picker.
+- Review and edit track metadata and artwork.
+- Browse your library, organize playlists, and use the library backup and repair tools.
+- Use the included MP3 Skull shortcut to select audio files and start an import.
 
-## Compatibility
+## Requirements
 
-- Minimum deployment target: iOS 17. On-device pairing is designed for iOS 27; manual pairing-file import is also available.
-- This is a sideloaded build. An unsigned IPA needs signing before installation.
-- A successful CI build does not verify pairing, library changes, or the shortcut on a physical phone. Back up your library before testing. Import only audio you have permission to use.
+| Item | What you need |
+| --- | --- |
+| iOS version | The app targets iOS 17 or newer. On-device pairing requires iOS 27 or newer. A compatible pairing file is the alternative. |
+| Installation | The GitHub release is an unsigned arm64 IPA. Sign and install it with your preferred sideloading tool. |
+| Local connection | Use LocalDevVPN when needed for device pairing and library access. Keep your pairing file private. |
+
+The current release is a preview. A successful build does not guarantee that pairing, library writes, or the shortcut will work on every iOS version or signing setup. Back up your library before trying a large import.
+
+## First import
+
+1. Download and sign the IPA, then open **MP3 Skull**.
+2. Open **Device Pairing**. On iOS 27 or newer, try on-device pairing. Otherwise, choose the manual option and select a compatible pairing file in Files.
+3. From the music screen, select one local audio file, review its metadata, and start the import.
+4. Verify the track appears in your library before importing a batch. You can then organize your tracks into playlists.
+
+Only import audio you own or have permission to use.
+
+## Shortcuts
+
+Use the MP3 Skull shortcut from the app’s shortcut setup. It selects audio files and passes them to the app. If Shortcuts cannot find the app action, verify the app is installed and opens normally, then remove the shortcut and add it again from the installed build. If it still fails, include your iOS version and sideloading tool in the issue report.
 
 ## Build from source
 
-The tracked project is a build overlay, not a pre-generated Xcode project. From the repository root on a Mac with Xcode 26.2, Rust/rustup, Git, and Python 3 with Pillow:
+You’ll need a Mac with **Xcode 26.2**, Git, Rust/rustup, and Python 3. Use a fresh checkout; the setup script fetches pinned dependencies and generates the Xcode project.
 
 ```sh
-bash byetunes-standalone/prepare.sh
-open byetunes-standalone/ByeTunes/MusicManager.xcodeproj
+git clone https://github.com/NightVibes33/MP3-Skull.git
+cd MP3-Skull
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install 'Pillow==12.0.0'
+bash scripts/prepare-project.sh --open
 ```
 
-Build the MusicManager scheme. The prepare script requires a fresh checkout and retrieves the pinned ByeTunes and pairing dependencies. See the [standalone build notes](byetunes-standalone/README.md) for the exact revisions and current limitations. The shortcut requires its own signing step; its compatibility can depend on the app's signing team.
+In Xcode, select the **MusicManager** scheme and an iOS device destination. Configure your signing team to install a local build. The [Build MP3 Skull IPA workflow](https://github.com/NightVibes33/MP3-Skull/actions/workflows/build.yml) also builds an unsigned IPA on demand.
 
-## Credits and licenses
+For release downloads, check the IPA against the attached `SHA256SUMS` file. On macOS, place both files in the same directory and run `shasum -a 256 -c SHA256SUMS`.
 
-- [ByeTunes by EduAlexxis](https://github.com/EduAlexxis/ByeTunes/tree/54491b21c9949fd0410f760cfca9e8cf11f06f1d): base app.
-- [Filza-27](https://github.com/NightVibes33/Filza-27/tree/92fa69df7f08e5af617a50b25f3564a37bf5dcbc): source of the standalone app's integration patches.
-- [AirCard/Airlift pairing code](https://github.com/ceoca69/erozzion-mod/tree/a8dc7e48b13e130e69c28269a43fc4a8b456952a/AirCard-iOS-main) and [idevice](https://github.com/jkcoxson/idevice): pairing and device communication.
-- See [ThirdPartyNotices](ThirdPartyNotices/) and the respective dependency licenses. The upstream licenses do not cover hosted services or imply any affiliation.
+## Reporting bugs
+
+Include the MP3 Skull build, iOS version, device model, how you installed it, and what you expected to happen. For pairing or import problems, note which step failed and whether one local track works. Redact device identifiers and account details; never attach pairing files or signing credentials.
+
+See [Security](SECURITY.md) for sensitive reports and [Third-party notices](ThirdPartyNotices/) for source attribution and licenses.
