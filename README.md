@@ -1,6 +1,6 @@
 # MP3 Skull
 
-Standalone iOS music library manager based on [ByeTunes](https://github.com/EduAlexxis/ByeTunes). Import local audio from Files, edit metadata, and manage playlists.
+Standalone iOS music library manager. Import local audio from Files, edit metadata, and manage playlists.
 
 This independent build packages the music app without the Filza file manager. It includes a device-pairing screen, library backup and repair tools, and support for an MP3 Skull shortcut. It does not use the official ByeTunes download or metadata backend.
 
