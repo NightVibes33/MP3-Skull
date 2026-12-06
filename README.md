@@ -2,7 +2,7 @@
 
 MP3 Skull is a standalone iOS app for bringing local audio into your Apple Music library. Select tracks from Files, edit their tags, and organize them into playlists.
 
-[Download MP3 Skull 2.5 Preview](https://github.com/NightVibes33/MP3-Skull/releases/tag/v2.5-mp3-skull) · [Report an issue](https://github.com/NightVibes33/MP3-Skull/issues/new)
+[MP3 Skull 2.5 Release](https://github.com/NightVibes33/MP3-Skull/releases/tag/v2.5-mp3-skull) · [Report an issue](https://github.com/NightVibes33/MP3-Skull/issues/new)
 
 ## What you can do
 
@@ -18,8 +18,6 @@ MP3 Skull is a standalone iOS app for bringing local audio into your Apple Music
 | iOS version | The app targets iOS 17 or newer. On-device pairing requires iOS 27 or newer. A compatible pairing file is the alternative. |
 | Installation | The GitHub release is an unsigned arm64 IPA. Sign and install it with your preferred sideloading tool. |
 | Local connection | Use LocalDevVPN when needed for device pairing and library access. Keep your pairing file private. |
-
-The current release is a preview. A successful build does not guarantee that pairing, library writes, or the shortcut will work on every iOS version or signing setup. Back up your library before trying a large import.
 
 ## First import
 
