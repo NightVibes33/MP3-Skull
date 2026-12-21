@@ -1,6 +1,8 @@
 name: Build MP3 Skull IPA
 on:
   workflow_dispatch:
+  push:
+    branches: [fix/mp3-skull-runtime]
 concurrency:
   group: mp3-skull-${{ github.ref }}
   cancel-in-progress: true
