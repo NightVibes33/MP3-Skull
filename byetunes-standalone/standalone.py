@@ -32,7 +32,7 @@ for path in app.glob("*.swift"):
     edit(path,lambda s:s.replace("com.EduAlexxis.MusicManager",newid).replace("group.com.edualexxis.MusicManager","group."+newid))
 # The app uses the exact pinned idevice C declarations and Airlift archive as Filza.
 (app/"Bridging-Header.h").write_text('#import "idevice.h"\n')
-(app/"idevice.h").write_bytes(Path("Vendor/PairingRuntime/include/idevice.h").read_bytes())
+# prepare.sh installs the transport header after Swift syntax checks.
 p=project.read_text().replace("com.EduAlexxis.MusicManager",newid)
 needle='SWIFT_OBJC_BRIDGING_HEADER = "MusicManager/Bridging-Header.h";'
 assert p.count(needle)==2

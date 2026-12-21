@@ -1,6 +1,8 @@
 name: Build MP3 Skull IPA
 on:
   workflow_dispatch:
+  push:
+    branches: [fix/mp3-skull-2.5.1]
 concurrency:
   group: mp3-skull-${{ github.ref }}
   cancel-in-progress: true
@@ -8,7 +10,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -18,7 +20,8 @@ jobs:
         with:
           xcode-version: '26.2'
       - name: Restore pairing-only runtime
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: pairing-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: byetunes-standalone/Vendor/PairingRuntime
           key: mp3-pairing-rust198-v2-${{ runner.os }}-${{ runner.arch }}-xcode26.2-${{ hashFiles('byetunes-standalone/scripts/build-pairing-runtime.sh') }}
@@ -32,6 +35,12 @@ jobs:
           set -o pipefail
           python3 -m py_compile byetunes-standalone/standalone.py
           bash byetunes-standalone/prepare.sh 2>&1 | tee byetunes-standalone/prepare.log
+      - name: Save verified pairing runtime
+        if: steps.pairing-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: byetunes-standalone/Vendor/PairingRuntime
+          key: mp3-pairing-rust198-v2-${{ runner.os }}-${{ runner.arch }}-xcode26.2-${{ hashFiles('byetunes-standalone/scripts/build-pairing-runtime.sh') }}
       - name: Build native iOS app
         working-directory: byetunes-standalone
         run: |

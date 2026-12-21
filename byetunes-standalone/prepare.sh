@@ -13,6 +13,11 @@ done
 bash scripts/patch-byetunes-manage-backups-typecheck.sh
 bash scripts/verify-byetunes-lyrics.sh
 bash scripts/verify-byetunes-album-color.sh
-bash scripts/build-pairing-runtime.sh
 cp ByeTunesMetadataCompat.swift ByeTunesDownloadParityCompat.swift ByeTunesOnDevicePairing.swift StandalonePairingImport.swift MP3SkullBackground.swift ByeTunes/MusicManager/
 python3 standalone.py
+cp MP3Import.swift ByeTunes/MusicManager/
+python3 scripts/repair-runtime.py
+cat MP3Import.swift scripts/test-import.swift | swift -swift-version 5 -
+xcrun swiftc -frontend -parse ByeTunes/MusicManager/*.swift
+bash scripts/build-pairing-runtime.sh
+cp Vendor/PairingRuntime/include/idevice.h ByeTunes/MusicManager/idevice.h
