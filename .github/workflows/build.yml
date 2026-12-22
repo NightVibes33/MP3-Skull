@@ -10,19 +10,17 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: maxim-lobanov/setup-xcode@1242409711ff5721add51979e9e11e23ebb7e5a4 # v1
-        with:
-          xcode-version: '26.2'
       - name: Verify build environment
         run: |
           set -euo pipefail
           sw_vers
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 27
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           test "$(uname -m)" = arm64
@@ -32,7 +30,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: byetunes-standalone/Vendor/PairingRuntime
-          key: mp3-pairing-rust198-v2-${{ runner.os }}-${{ runner.arch }}-xcode26.2-${{ hashFiles('byetunes-standalone/scripts/build-pairing-runtime.sh') }}
+          key: mp3-pairing-rust198-v2-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('byetunes-standalone/scripts/build-pairing-runtime.sh') }}
       - name: Install icon preprocessing tools
         run: |
           python3 -m venv "$RUNNER_TEMP/mp3-python"
@@ -48,7 +46,7 @@ jobs:
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: byetunes-standalone/Vendor/PairingRuntime
-          key: mp3-pairing-rust198-v2-${{ runner.os }}-${{ runner.arch }}-xcode26.2-${{ hashFiles('byetunes-standalone/scripts/build-pairing-runtime.sh') }}
+          key: mp3-pairing-rust198-v2-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('byetunes-standalone/scripts/build-pairing-runtime.sh') }}
       - name: Build native iOS app
         working-directory: byetunes-standalone
         run: |
