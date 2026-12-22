@@ -219,12 +219,47 @@ replace("""    func establishHeartbeat(_ completion: @escaping (Bool) -> Void) {
         let sessionID = heartbeatSessionID""", """    private func establishHeartbeat(sessionID: UInt64, _ completion: @escaping (Bool) -> Void) {""")
 replace('        DispatchQueue.main.async {\n            self.connectionStatus = "Connected"', '        DispatchQueue.main.async {\n            guard sessionID == self.heartbeatSessionID else { return }\n            self.connectionStatus = "Connected"')
 replace("                    if !self.heartbeatReady {", "                    guard sessionID == self.heartbeatSessionID else { return }\n                    if !self.heartbeatReady {")
-replace("            guard marcoErr == IdeviceSuccess else {", """            guard sessionID == heartbeatSessionID else { break }
-            guard marcoErr == IdeviceSuccess else {
-                consecutiveReadFailures += 1
-                if consecutiveReadFailures >= 3 { break }""")
-replace("            if newInterval > 0 {", "            consecutiveReadFailures = 0\n            if newInterval > 0 {")
-replace("        var marcoInterval: UInt64 = 10", "        var consecutiveReadFailures = 0\n        var marcoInterval: UInt64 = 10")
+replace("        var marcoInterval: UInt64 = 10", "        var health = MP3HeartbeatHealth()\n        var marcoInterval: UInt64 = 10")
+section("            guard marcoErr == IdeviceSuccess else {", "            if newInterval > 0 {", """            if let error = marcoErr {
+                idevice_error_free(error)
+                guard sessionID == heartbeatSessionID else { break }
+                let lost = health.lostConnection(busy: transferGate.busy) {
+                    var probe: AfcClientHandle?
+                    let failure = connectAfcClient(&probe)
+                    if let failure { idevice_error_free(failure) }
+                    guard let probe else { return false }
+                    afc_client_free(probe)
+                    return failure == nil
+                }
+                if lost && !transferGate.busy && sessionID == heartbeatSessionID {
+                    Logger.shared.log("[Connection] Heartbeat and two independent AFC checks failed.")
+                    break
+                }
+                Thread.sleep(forTimeInterval: 1)
+                continue
+            }
+            guard sessionID == heartbeatSessionID else { break }
+            health.received()
+""")
+replace("                consecutivePoloFailures += 1", """                if let poloErr { idevice_error_free(poloErr) }
+                if transferGate.busy { continue }
+                consecutivePoloFailures += 1""")
+replace('private let BUILD_VERSION = "v2.5"', 'private let BUILD_VERSION = "v2.5.2 (15)"')
+replace("        if !forceReconnect && heartbeatReady && hasActiveTransport && canStillReachDevice() {", "        if !forceReconnect && heartbeatReady && hasActiveTransport {")
+replace("        if heartbeatReady && hasActiveTransport && canStillReachDevice() {", "        if heartbeatReady && hasActiveTransport {")
+replace("                        idevice_error_free(readErr)\n                        completion(nil)", """                        let retry = attempt == 1 && self.isConnectionLossError(readErr)
+                        idevice_error_free(readErr)
+                        if retry && self.reconnectAfcClient(&afc, reason: remotePath) { continue }
+                        completion(nil)""")
+replace('        Logger.shared.log("[DeviceManager] AFC transport lost', """        if heartbeatReady && hasActiveTransport {
+            let error = connectAfcClient(&afc)
+            if error == nil && afc != nil { return true }
+            if let error { idevice_error_free(error) }
+            if let stale = afc { afc_client_free(stale); afc = nil }
+        }
+        Logger.shared.log("[DeviceManager] AFC transport lost""")
+replace('            guard afc != nil else {\n                Logger.shared.log("[DeviceManager] ERROR: AFC client is nil for download")', """            guard afc != nil || self.reconnectAfcClient(&afc, reason: remotePath) else {
+                Logger.shared.log("[DeviceManager] ERROR: AFC client is nil for download")""")
 replace("Dictionary(uniqueKeysWithValues: artworkInfo.map { ($0.itemPid, $0) })", "Dictionary(artworkInfo.map { ($0.itemPid, $0) }, uniquingKeysWith: { _, latest in latest })")
 save()
 
@@ -615,7 +650,7 @@ project = app.parent/"MusicManager.xcodeproj/project.pbxproj"
 build = project.read_text()
 assert "CURRENT_PROJECT_VERSION = 2.2;" in build
 # Product version is independent of the release number.
-project.write_text(build.replace("CURRENT_PROJECT_VERSION = 2.2;", "CURRENT_PROJECT_VERSION = 14;").replace("MARKETING_VERSION = 2.5;", "MARKETING_VERSION = 2.5.1;"))
+project.write_text(build.replace("CURRENT_PROJECT_VERSION = 2.2;", "CURRENT_PROJECT_VERSION = 15;").replace("MARKETING_VERSION = 2.5;", "MARKETING_VERSION = 2.5.2;"))
 extension_info = app.parent/"MusicManagerLiveActivity/Info.plist"
 extension_info.write_text(extension_info.read_text().replace("ByeTunes Activity", "MP3 Skull Activity"))
 
@@ -712,3 +747,6 @@ replace('                if self.connectionStatus == "Connecting..." { self.conn
 save()
 print("PASS: MP3 Skull runtime checks applied")
 
+read("MusicView")
+replace("manager.startHeartbeat(forceReconnect: true)", "manager.startHeartbeat()", 2)
+save()

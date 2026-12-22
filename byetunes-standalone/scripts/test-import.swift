@@ -69,3 +69,15 @@ retry(false)
 precondition(completions == [true, false])
 print("PASS: transfer exclusion and once-only completion")
 
+var health = MP3HeartbeatHealth()
+for _ in 0..<120 {
+    precondition(!health.lostConnection(busy: true) { fatalError() })
+    precondition(!health.lostConnection(busy: false) { true })
+}
+for _ in 0..<120 { precondition(!health.lostConnection(busy: false) { true }) }
+health.received() // Start the outage immediately after a successful heartbeat.
+for _ in 0..<11 { precondition(!health.lostConnection(busy: false) { false }) }
+precondition(health.lostConnection(busy: false) { false })
+health.received()
+precondition(!health.lostConnection(busy: false) { false })
+print("PASS: active transfers, reachable file service, sustained failure and recovery")

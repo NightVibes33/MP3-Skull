@@ -104,3 +104,26 @@ final class MP3TransferGate: @unchecked Sendable {
         }
     }
 }
+
+extension MP3TransferGate {
+    nonisolated var busy: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return active != nil
+    }
+}
+
+struct MP3HeartbeatHealth {
+    private var missed = 0
+    private var failedChecks = 0
+    mutating func received() { missed = 0; failedChecks = 0 }
+    mutating func lostConnection(busy: Bool, reachable: () -> Bool) -> Bool {
+        if busy { received(); return false }
+        missed += 1
+        guard missed >= 6 else { return false }
+        missed = 0
+        if reachable() { failedChecks = 0; return false }
+        failedChecks += 1
+        return failedChecks >= 2
+    }
+}
