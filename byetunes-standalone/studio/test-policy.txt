@@ -1,0 +1,12 @@
+precondition(!TrackPolicy.searchable("2c5400e43c70139bf6959cc2d98b87c5"))
+precondition(TrackPolicy.clean("Song [Official Music Video]") == "Song")
+precondition(TrackPolicy.score("Fresh Air (Bel-Air)", "Juice WRLD", 142000, "Ransom (Remix)", "Juice WRLD", 142000) == 0)
+precondition(TrackPolicy.score("Rockout Danny", "Back Of My Mind [Official Music Video]", 142000, "Back Of My Mind", "Rockout Danny", 142050) == 90)
+precondition(TrackPolicy.score("Song", "Artist", 180000, "Song", "Artist", 190000) == 0)
+precondition(TrackPolicy.score("Song", "Artist", 180000, "Song", "Artist", 180000) == 100)
+precondition(TrackPolicy.score("Song", "Unknown Artist", 180000, "Song", "Artist", 180000) == 0)
+for value in ["R&B", "A=B", "Björk", "AC/DC", "100% Hits", "A + B"] {
+    let escaped = value.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
+    precondition(!escaped.contains("&") && !escaped.contains("=") && escaped.removingPercentEncoding == value)
+}
+print("PASS: identity, duration, reversed tags, video titles and playlist escaping")

@@ -1,0 +1,2055 @@
+--- a/MusicManager/BackupRestoreView.swift
++++ b/MusicManager/BackupRestoreView.swift
+@@ -315,7 +315,7 @@
+         }
+         .sheet(isPresented: $showingPlaylistSelector) {
+             PlaylistBackupSelectorSheet(manager: manager) { successMsg, _ in
+-                showToastMessage(title: successMsg, icon: "checkmark.circle.fill")
++                showInfo("Playlist backup", successMsg)
+             }
+         }
+         .sheet(isPresented: $showingBackupFolderPicker) {
+--- a/MusicManager/ContentView.swift
++++ b/MusicManager/ContentView.swift
+@@ -64,6 +64,7 @@
+ 
+ 
+         }
++        .safeAreaInset(edge: .bottom) { MiniPlaybackBar() }
+         .onReceive(NotificationCenter.default.publisher(for: NSNotification.Name("ShowLogViewer"))) { _ in
+             showingLogViewer = true
+         }
+@@ -105,6 +106,21 @@
+         }
+         .onOpenURL { url in
+             let host = (url.host ?? "").lowercased()
++            if url.scheme == "mp3skull", host == "workflow" {
++                let defaults = UserDefaults.standard
++                guard let nonce = defaults.string(forKey: "workflow.request"),
++                      url.pathComponents.count == 3, url.pathComponents[1] == nonce else { return }
++                defaults.removeObject(forKey: "workflow.request")
++                let reached = defaults.string(forKey: "lastWorkingMusicAction") == Bundle.main.bundleIdentifier
++                let result: String
++                switch url.lastPathComponent {
++                case "success": result = reached ? "Verified with this app ID." : "Workflow returned without a successful import. Check its Add Music action."
++                case "cancel": result = "Test cancelled."
++                default: result = "Shortcut failed. Check its name, installation and app action."
++                }
++                defaults.set(result, forKey: "workflow.result")
++                return
++            }
+             if url.scheme?.lowercased() == "mp3skull" ||
+                host.contains("spotify.com") ||
+                host.contains("music.apple.com") ||
+@@ -122,6 +138,9 @@
+                 manager.stopHeartbeat()
+             }
+         }
++        .onChange(of: manager.heartbeatReady, initial: true) { _, ready in
++            if ready { manager.dailyBackupIfNeeded() }
++        }
+         .onChange(of: songsPersistenceSignature) { _, snapshot in
+             QueuePersistenceStore.store(snapshot)
+         }
+@@ -146,6 +165,11 @@
+     private func restorePersistedSongQueueIfNeeded() {
+         guard songs.isEmpty else { return }
+         let restored = QueuePersistenceStore.loadMusicQueue()
++        if let message = QueuePersistenceStore.recoveryMessage { importError = message }
++        if let interrupted = UserDefaults.standard.string(forKey: "unfinishedMusicWrite") {
++            importError = (importError ?? "") + " Interrupted operation — " + interrupted + ". Check the library before retrying."
++            UserDefaults.standard.removeObject(forKey: "unfinishedMusicWrite")
++        }
+         guard !restored.isEmpty else { return }
+         songs = restored
+         Logger.shared.log("[ContentView] Restored \(restored.count) queued song(s) from last session")
+@@ -221,7 +245,9 @@
+         }, completion: { success in
+             DispatchQueue.main.async {
+                 self.isInjecting = false
++                MusicPause.shared.resume()
+                 if success {
++                    MusicJournal.record(songsToInject)
+                     self.status = "Injected successfully!"
+                     
+                     for song in songsToInject {
+--- a/MusicManager/DeviceLibraryBrowserView.swift
++++ b/MusicManager/DeviceLibraryBrowserView.swift
+@@ -449,6 +449,13 @@
+                             ) {
+                                 exportSelectedPlaylists()
+                             }
++                            actionCapsule(title: "Merge copy", systemImage: "rectangle.stack.badge.plus", isPrimary: false, isDisabled: selectedPlaylistPids.isEmpty || isSyncingPlaylists || isLoading) {
++                                var seen = Set<Int64>()
++                                let tracks = playlists.filter { selectedPlaylistPids.contains($0.pid) }
++                                    .flatMap { $0.songs }.map(\.itemPid).filter { seen.insert($0).inserted }
++                                guard !tracks.isEmpty else { return }
++                                applyPlaylistActions([.createWithSongs(name: "Merged " + Date().formatted(), songPids: tracks)])
++                            }
+ 
+                             actionCapsule(
+                                 title: "Delete",
+--- a/MusicManager/DownloadLiveActivityManager.swift
++++ b/MusicManager/DownloadLiveActivityManager.swift
+@@ -78,7 +78,7 @@
+         let state = DownloadLiveActivityAttributes.ContentState(
+             items: items,
+             queueText: queueText,
+-            statusText: statusText(for: phase),
++            statusText: queueText.hasPrefix("Import ") ? queueText : statusText(for: phase),
+             speedText: formattedSpeed(speedBps),
+             phase: phase
+         )
+@@ -93,7 +93,7 @@
+         let state = DownloadLiveActivityAttributes.ContentState(
+             items: [],
+             queueText: queueText,
+-            statusText: statusText(for: phase),
++            statusText: queueText.hasPrefix("Import ") ? queueText : statusText(for: phase),
+             speedText: formattedSpeed(0),
+             phase: phase
+         )
+--- a/MusicManager/Info.plist
++++ b/MusicManager/Info.plist
+@@ -5,6 +5,7 @@
+ 	<key>BGTaskSchedulerPermittedIdentifiers</key>
+ 	<array>
+ 		<string>com.nightvibes33.mp3skull.metadataRefresh</string>
++		<string>com.nightvibes33.mp3skull.libraryBackup</string>
+ 	</array>
+ 	<key>CFBundleDisplayName</key>
+ 	<string>MP3 Skull</string>
+--- a/MusicManager/LibraryRepairView.swift
++++ b/MusicManager/LibraryRepairView.swift
+@@ -5,6 +5,8 @@
+     @ObservedObject var manager: DeviceManager
+     @Binding var status: String
+ 
++    @State private var confirmRepair = false
++    @State private var repairPlan = ""
+     @State private var isFixingArtwork = false
+     @State private var isFixingAlphabeticalOrder = false
+     @State private var isRebuildingAlbumArtwork = false
+@@ -306,6 +308,25 @@
+         .animation(.spring(response: 0.3, dampingFraction: 0.85), value: isFixingAlphabeticalOrder)
+         .navigationTitle("Library Repair")
+         .navigationBarTitleDisplayMode(.inline)
++        .sheet(isPresented: $confirmRepair) {
++            NavigationStack {
++                ScrollView {
++                    Text("A full backup will be created before removing the following files and records. If the list changes, repair stops.")
++                        .padding()
++                    Text(repairPlan).font(.caption.monospaced()).textSelection(.enabled).padding()
++                }
++                .navigationTitle("Review repair")
++                .toolbar {
++                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { confirmRepair = false } }
++                    ToolbarItem(placement: .confirmationAction) {
++                        Button("Back up & repair", role: .destructive) {
++                            confirmRepair = false
++                            startVerifiedRepair()
++                        }
++                    }
++                }
++            }
++        }
+         .alert(infoAlertTitle, isPresented: $showingInfoAlert) {
+             Button("OK", role: .cancel) {}
+         } message: {
+@@ -427,9 +448,21 @@
+ 
+     private func runDatabaseRepairDoctor() {
+         isRunningRepairDoctor = true
++        manager.runDatabaseRepairDoctor(progress: { text, fraction in
++            DispatchQueue.main.async { self.updateArtworkFixProgress(text); self.artworkFixProgress = fraction }
++        }) { ok, preview in
++            DispatchQueue.main.async {
++                self.isRunningRepairDoctor = false
++                if ok { self.repairPlan = preview; self.confirmRepair = true }
++                else { self.showInfo("Scan failed", preview) }
++            }
++        }
++    }
++    private func startVerifiedRepair() {
++        isRunningRepairDoctor = true
+         updateArtworkFixProgress("Starting library cleanup & repair...")
+ 
+-        manager.runDatabaseRepairDoctor { statusMessage, progressFraction in
++        manager.runDatabaseRepairDoctor(approved: repairPlan) { statusMessage, progressFraction in
+             DispatchQueue.main.async {
+                 self.updateArtworkFixProgress(statusMessage)
+             }
+--- a/MusicManager/Logger.swift
++++ b/MusicManager/Logger.swift
+@@ -94,6 +94,7 @@
+         logQueue.async {
+             DispatchQueue.main.async {
+                 self.logs.append(formattedMessage + "\n")
++                if self.logs.utf8.count > 512_000 { self.logs = String(self.logs.suffix(160_000)) }
+             }
+         }
+     }
+--- a/MusicManager/ManageBackupsView.swift
++++ b/MusicManager/ManageBackupsView.swift
+@@ -874,13 +874,26 @@
+     }
+ 
+     private func executeRestorePlaylist(actions: [DeviceManager.PlaylistAction]) {
++        let expected: [(String, [Int64])] = actions.compactMap { action in
++            if case let .createWithSongs(name, ids) = action { return (name, ids) }
++            return nil
++        }
+         isRestoringPlaylistAction = true
+         manager.applyPlaylistEdits(actions: actions) { success, message in
+             DispatchQueue.main.async {
+                 self.isRestoringPlaylistAction = false
+                 if success {
+-                    self.showToastMessage(title: "Playlist restored!", icon: "checkmark.circle.fill")
+-                    self.loadDeviceSongsAndPlaylists()
++                    self.isRestoringPlaylistAction = true
++                    self.manager.fetchExportablePlaylists { saved in
++                        let verified = !expected.isEmpty && expected.allSatisfy { wanted in
++                            saved.contains { $0.name == wanted.0 && $0.songPids == wanted.1 }
++                        }
++                        DispatchQueue.main.async {
++                            self.isRestoringPlaylistAction = false
++                            self.showToastMessage(title: verified ? "Playlist verified" : "Could not verify track order. Review the playlist.", icon: verified ? "checkmark.circle.fill" : "exclamationmark.triangle")
++                            self.loadDeviceSongsAndPlaylists()
++                        }
++                    }
+                 } else {
+                     self.showToastMessage(title: "Restore failed: \(message)", icon: "xmark.circle.fill")
+                 }
+--- a/MusicManager/MusicManagerApp.swift
++++ b/MusicManager/MusicManagerApp.swift
+@@ -6,11 +6,13 @@
+         _ application: UIApplication,
+         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+     ) -> Bool {
++        DailyMusicBackup.register()
+         BackgroundMetadataFetchManager.shared.registerBackgroundTask()
+         return true
+     }
+ 
+     func applicationDidEnterBackground(_ application: UIApplication) {
++        DailyMusicBackup.schedule()
+         BackgroundMetadataFetchManager.shared.scheduleBackgroundProcessing()
+     }
+ 
+--- a/MusicManager/MusicManagerIntents.swift
++++ b/MusicManager/MusicManagerIntents.swift
+@@ -66,6 +66,8 @@
+         }
+         
+         if success {
++            MusicJournal.record(songs)
++            UserDefaults.standard.set(Bundle.main.bundleIdentifier, forKey: "lastWorkingMusicAction")
+             if skipped > 0 {
+                 return .result(dialog: "Added \(count) song(s). Skipped \(skipped) unreadable file(s).")
+             }
+@@ -80,6 +82,7 @@
+ 
+ @available(iOS 16.0, *)
+ struct InjectRingtoneIntent: AppIntent {
++    static var isDiscoverable: Bool { false }
+     static var title: LocalizedStringResource = "Inject Ringtone"
+     static var description = IntentDescription("Injects an audio file as a ringtone to your device")
+     
+@@ -165,16 +168,6 @@
+             systemImageName: "music.note"
+         )
+         
+-        AppShortcut(
+-            intent: InjectRingtoneIntent(),
+-            phrases: [
+-                "Inject ringtone with \(.applicationName)",
+-                "Add ringtone to \(.applicationName)",
+-                "Import ringtone to \(.applicationName)"
+-            ],
+-            shortTitle: "Inject Ringtone",
+-            systemImageName: "bell.fill"
+-        )
+     }
+ }
+ 
+@@ -184,6 +177,8 @@
+ 
+ /// Shares the prebuilt workflow, not a link to the Shortcuts app.
+ struct MP3SkullShortcutInstallRow: View {
++    @AppStorage("workflow.result") private var result = ""
++    @State private var testWorkflow = false
+     @State private var showInstructions = false
+     @State private var exporting = false
+     private var matchesWorkflow: Bool {
+@@ -191,12 +186,38 @@
+     }
+ 
+     private var shortcutFile: URL? {
+-        Bundle.main.url(forResource: "MP3 Skull", withExtension: "shortcut")
++        guard let file = Bundle.main.url(forResource: "MP3 Skull", withExtension: "shortcut"),
++              let bytes = try? Data(contentsOf: file, options: .mappedIfSafe),
++              bytes.starts(with: "AEA1".utf8), bytes.count > 4 else { return nil }
++        return file
+     }
+ 
+     var body: some View {
+         if let file = shortcutFile {
+             VStack(alignment: .leading, spacing: 12) {
++                if let last = UserDefaults.standard.string(forKey: "lastWorkingMusicAction"), last == Bundle.main.bundleIdentifier {
++                    Label("Music action succeeded with this app ID", systemImage: "checkmark.circle")
++                }
++                Button("Test installed shortcut") { testWorkflow = true }
++                    .padding(.horizontal)
++                    .confirmationDialog("Run MP3 Skull in Shortcuts? Files you choose will be imported.", isPresented: $testWorkflow, titleVisibility: .visible) {
++                        Button("Open Shortcuts") {
++                            let nonce = UUID().uuidString
++                            let defaults = UserDefaults.standard
++                            defaults.set(nonce, forKey: "workflow.request")
++                            defaults.removeObject(forKey: "lastWorkingMusicAction")
++                            var target = URLComponents(string: "shortcuts://x-callback-url/run-shortcut")
++                            target?.queryItems = [URLQueryItem(name: "name", value: "MP3 Skull")] + ["success","cancel","error"].map {
++                                URLQueryItem(name: "x-" + $0, value: "mp3skull://workflow/\(nonce)/\($0)")
++                            }
++                            guard let url = target?.url else { return }
++                            result = "Waiting for Shortcuts…"
++                            UIApplication.shared.open(url) { opened in
++                                if !opened { result = "Could not open Shortcuts." }
++                            }
++                        }
++                    }
++                if !result.isEmpty { Text(result).font(.caption).padding(.horizontal) }
+                 if !matchesWorkflow {
+                     Text("Your signing app changed the app ID. Use the installed MP3 Skull action below. The bundled workflow may require selecting that action again.")
+                         .font(.footnote)
+@@ -252,7 +273,7 @@
+                 Text("Save MP3 Skull.shortcut and tap the saved file in Files. Review the VPN and file actions and tap Add Shortcut. If your signing app changed the app ID, use the installed Add Music to Library action in Shortcuts.")
+             }
+         } else {
+-            Label("The bundled shortcut is missing. Reinstall the latest build.", systemImage: "exclamationmark.triangle")
++            Label("The bundled shortcut is absent or invalid. Reinstall the latest build.", systemImage: "exclamationmark.triangle")
+                 .font(.footnote)
+                 .foregroundStyle(.secondary)
+                 .padding()
+--- a/MusicManager/MusicView.swift
++++ b/MusicManager/MusicView.swift
+@@ -14,6 +14,10 @@
+         var id: Int64 { pid }
+     }
+     @State private var showingMusicPicker = false
++    @State private var paused = false
++    @State private var toolsOpen = false
++    @State private var transferStarted = Date()
++    @State private var remainingTime = ""
+     @State private var injectProgress: CGFloat = 0
+     @State private var showPlaylistAlert = false
+     @State private var playlistName = ""
+@@ -110,6 +114,19 @@
+                 
+                 VStack(alignment: .leading, spacing: 4) {
+                     HStack(spacing: 10) {
++                        Button { toolsOpen = true } label: {
++                            Image(systemName: "slider.horizontal.3").frame(width: 32, height: 40)
++                        }.accessibilityLabel("Music tools").onAppear { paused = MusicPause.shared.active }
++                        if (isInjecting && totalInjectCount > 0) || MusicPause.shared.active {
++                            Button {
++                                paused = !MusicPause.shared.active
++                                if paused {
++                                    MusicPause.shared.pause()
++                                    self.showToast(title: "Paused after current uploads", icon: "pause.fill")
++                                } else { MusicPause.shared.resume() }
++                            } label: { Image(systemName: paused ? "play.fill" : "pause.fill") }
++                            .accessibilityLabel(paused ? "Resume queued transfers" : "Pause after current transfers")
++                        }
+                         Text("Music")
+                             .font(.system(size: 34, weight: .bold))
+                         
+@@ -205,7 +222,7 @@
+                                 HStack {
+                                     Spacer()
+                                     if isInjecting {
+-                                        Text("Injecting \(currentInjectIndex)/\(totalInjectCount)")
++                                        Text("Importing \(currentInjectIndex)/\(totalInjectCount)\(remainingTime)")
+                                             .font(.body.weight(.medium))
+                                     } else {
+                                         Image(systemName: "arrow.down.to.line")
+@@ -485,6 +502,9 @@
+             .transition(.move(edge: .bottom).combined(with: .opacity))
+             .zIndex(100)
+         }
++        }
++        .sheet(isPresented: $toolsOpen) {
++            MusicTools(songs: $songs, busy: isInjecting || isImporting || isAutoFetchingMetadata)
+         }
+         .sheet(isPresented: $showingMusicPicker) {
+             DocumentPicker(types: Self.supportedAudioTypes, allowsMultiple: true) { urls in
+@@ -813,6 +833,11 @@
+ 
+             guard let info = try? sourceURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                   info.isRegularFile == true, info.fileSize != 0 else { skippedCount += 1; return }
++            guard MusicStorage.room(for: info.fileSize ?? 0) else {
++                skippedCount += 1
++                Task { @MainActor in self.showToast(title: "Insufficient storage for import", icon: "externaldrive.badge.exclamationmark") }
++                return
++            }
+             let safeName = sourceURL.lastPathComponent
+             let ext = sourceURL.pathExtension.lowercased()
+             let stagedName = "\(UUID().uuidString)_\(safeName)"
+@@ -875,7 +900,7 @@
+                 Logger.shared.log("[MusicView] Fallback metadata used for \(localURL.lastPathComponent)")
+             }
+ 
+-            if (UserDefaults.standard.string(forKey: "metadataSource") ?? "apple") != "local" {
++            if !UserDefaults.standard.bool(forKey: "localQueueOnly"), (UserDefaults.standard.string(forKey: "metadataSource") ?? "apple") != "local" {
+                 song = await SongMetadata.enrichDownloadedSong(song)
+             }
+ 
+@@ -1070,31 +1095,43 @@
+     
+     private func startInjectionProcess() {
+         
+-        let progressTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
+-            if self.injectProgress < 0.9 {
+-                self.injectProgress += 0.02
+-            }
+-        }
++        UserDefaults.standard.set("Music import", forKey: "unfinishedMusicWrite")
++        transferStarted = Date()
++        remainingTime = ""
+         
+         let songsToInfect = songs 
+         
+         manager.injectSongs(songs: songsToInfect, progress: { progressText in
+             DispatchQueue.main.async {
+                 
+-                if let range = progressText.range(of: #"(\d+)/\d+"#, options: .regularExpression),
++                if progressText.hasPrefix("Uploading "), !progressText.hasPrefix("Uploading artwork"), let range = progressText.range(of: #"(\d+)/\d+"#, options: .regularExpression),
+                    let index = Int(progressText[range].split(separator: "/").first ?? "") {
++                    guard let total = Int(progressText[range].split(separator: "/").last ?? ""), total > 0 else { return }
++                    self.totalInjectCount = total
+                     self.currentInjectIndex = index
++                    if index > 0 && index < total {
++                        let eta = Date().timeIntervalSince(self.transferStarted) * Double(total - index) / Double(index)
++                        self.remainingTime = " · ~\(max(1, Int(eta)))s"
++                    } else { self.remainingTime = "" }
+                     
+                     self.injectProgress = CGFloat(index) / CGFloat(self.totalInjectCount) * 0.9
++                    DownloadLiveActivityManager.shared.update(
++                        items: [.init(trackName: "Music import", artistName: "\(index) of \(total)\(self.remainingTime)", progress: Double(self.injectProgress))],
++                        queueText: "Import \(index)/\(total)", speedBps: 0, phase: .preparing)
+                     
+                 }
+             }
+         }) { success in
+             DispatchQueue.main.async {
+-                progressTimer.invalidate()
++                MusicPause.shared.resume()
++                DownloadLiveActivityManager.shared.end(queueText: success ? "Import complete" : "Import failed", phase: success ? .completed : .failed)
++                self.paused = false
++                self.totalInjectCount = 0
++                UserDefaults.standard.removeObject(forKey: "unfinishedMusicWrite")
++                if success { MusicJournal.record(songsToInfect) }
+                 
+                 withAnimation(.easeOut(duration: 0.3)) {
+-                    self.injectProgress = 1.0
++                    self.injectProgress = success ? 1 : 0
+                 }
+                 
+                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+@@ -1477,7 +1514,7 @@
+     }
+ 
+     private func duplicateSignature(for song: SongMetadata) -> String {
+-        "\(normalizeDuplicateField(song.title))|\(normalizeDuplicateField(song.artist))|\(normalizeDuplicateField(song.album))"
++        "\(normalizeDuplicateField(song.title))|\(normalizeDuplicateField(song.artist))|\(normalizeDuplicateField(song.album))|\(song.durationMs / 1000)"
+     }
+ 
+     private func normalizeDuplicateField(_ value: String) -> String {
+@@ -1571,29 +1608,41 @@
+     }
+ 
+     private func startPlaylistInjection(name: String?, pid: Int64?) {
+-        let progressTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { timer in
+-            if self.injectProgress < 0.9 {
+-                self.injectProgress += 0.02
+-            }
+-        }
++        UserDefaults.standard.set("Music import", forKey: "unfinishedMusicWrite")
++        transferStarted = Date()
++        remainingTime = ""
+         
+         let songsToInfect = songs
+         
+         manager.injectSongsAsPlaylist(songs: songsToInfect, playlistName: name, targetPlaylistPid: pid, progress: { progressText in
+             DispatchQueue.main.async {
+-                if let range = progressText.range(of: #"(\d+)/\d+"#, options: .regularExpression),
++                if progressText.hasPrefix("Uploading "), !progressText.hasPrefix("Uploading artwork"), let range = progressText.range(of: #"(\d+)/\d+"#, options: .regularExpression),
+                    let index = Int(progressText[range].split(separator: "/").first ?? "") {
++                    guard let total = Int(progressText[range].split(separator: "/").last ?? ""), total > 0 else { return }
++                    self.totalInjectCount = total
+                     self.currentInjectIndex = index
++                    if index > 0 && index < total {
++                        let eta = Date().timeIntervalSince(self.transferStarted) * Double(total - index) / Double(index)
++                        self.remainingTime = " · ~\(max(1, Int(eta)))s"
++                    } else { self.remainingTime = "" }
+                     self.injectProgress = CGFloat(index) / CGFloat(self.totalInjectCount) * 0.9
++                    DownloadLiveActivityManager.shared.update(
++                        items: [.init(trackName: "Music import", artistName: "\(index) of \(total)\(self.remainingTime)", progress: Double(self.injectProgress))],
++                        queueText: "Import \(index)/\(total)", speedBps: 0, phase: .preparing)
+                     
+                 }
+             }
+         }) { success in
+             DispatchQueue.main.async {
+-                progressTimer.invalidate()
++                MusicPause.shared.resume()
++                DownloadLiveActivityManager.shared.end(queueText: success ? "Import complete" : "Import failed", phase: success ? .completed : .failed)
++                self.paused = false
++                self.totalInjectCount = 0
++                UserDefaults.standard.removeObject(forKey: "unfinishedMusicWrite")
++                if success { MusicJournal.record(songsToInfect) }
+                 
+                 withAnimation(.easeOut(duration: 0.3)) {
+-                    self.injectProgress = 1.0
++                    self.injectProgress = success ? 1 : 0
+                 }
+                 
+                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+--- a/MusicManager/OnboardingView.swift
++++ b/MusicManager/OnboardingView.swift
+@@ -55,6 +55,12 @@
+ 
+                 Spacer()
+ 
++                Button("Prepare music offline") {
++                    UserDefaults.standard.set(true, forKey: "localQueueOnly")
++                    isComplete = true
++                }
++                .buttonStyle(.bordered)
++                .padding(.bottom)
+                 connectCard
+                     .offset(y: animateContent ? 0 : 50)
+                     .opacity(animateContent ? 1 : 0)
+--- a/MusicManager/PlaylistBackupSelectorSheet.swift
++++ b/MusicManager/PlaylistBackupSelectorSheet.swift
+@@ -187,13 +187,19 @@
+         
+         try? FileManager.default.createDirectory(at: backupsDir, withIntermediateDirectories: true)
+ 
++        let indexed = Dictionary(deviceSongs.map { ($0.itemPid, $0) }, uniquingKeysWith: { first, _ in first })
++        var failures = [String]()
+         for playlist in playlists where selectedPids.contains(playlist.pid) {
+             let pSongs = playlist.songPids.compactMap { pid in
+-                deviceSongs.first(where: { $0.itemPid == pid })
+-            }
+-            
++                indexed[pid]
++            }
++            
++            guard pSongs.count == playlist.songPids.count else {
++                failures.append("\(playlist.name) missing \(playlist.songPids.count - pSongs.count) tracks")
++                continue
++            }
+             var m3uContent = "#EXTM3U\n"
+-            m3uContent += "#EXT-BYETUNES-PLAYLIST:name=\(playlist.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? playlist.name)\n"
++            m3uContent += "#EXT-BYETUNES-PLAYLIST:name=\(playlist.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? playlist.name)\n"
+             
+             for song in pSongs {
+                 let metaLine = encodeMetadata(
+@@ -212,28 +218,27 @@
+             }
+             
+             let sanitizedName = DeviceManager.sanitizedExportFilenameBase(playlist.name)
+-            let fileURL = backupsDir.appendingPathComponent("\(sanitizedName).m3u")
++            let fileURL = backupsDir.appendingPathComponent("\(sanitizedName.prefix(48))-\(playlist.pid)-\(UUID().uuidString.prefix(8)).m3u")
+             
+             do {
+                 try m3uContent.write(to: fileURL, atomically: true, encoding: .utf8)
+                 exportedURLs.append(fileURL)
+             } catch {
++                failures.append(playlist.name + " — " + error.localizedDescription)
+                 Logger.shared.log("[PlaylistBackupSelectorSheet] Failed to write playlist backup \(playlist.name): \(error.localizedDescription)")
+             }
+         }
+ 
+-        if !exportedURLs.isEmpty {
+-            let text = "Successfully backed up \(exportedURLs.count) playlist(s) locally."
+-            onCompletion(text, exportedURLs)
+-            dismiss()
+-        }
++        let summary = "Saved \(exportedURLs.count) of \(selectedPids.count) playlists."
++        onCompletion(([summary] + failures).joined(separator: "\n"), exportedURLs)
++        dismiss()
+     }
+ 
+     private func encodeMetadata(title: String, artist: String, album: String, durationMs: Int, fileSize: Int, remoteFilename: String) -> String {
+-        let t = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+-        let a = artist.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+-        let al = album.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+-        let f = remoteFilename.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
++        let t = title.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
++        let a = artist.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
++        let al = album.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
++        let f = remoteFilename.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+         return "#EXT-BYETUNES-METADATA:title=\(t)&artist=\(a)&album=\(al)&durationMs=\(durationMs)&fileSize=\(fileSize)&remoteFilename=\(f)"
+     }
+ }
+--- a/MusicManager/QueuePersistence.swift
++++ b/MusicManager/QueuePersistence.swift
+@@ -1,3 +1,4 @@
++import CryptoKit
+ import Foundation
+ 
+ struct PersistedSong: Codable, Equatable {
+@@ -11,6 +12,8 @@
+     var durationMs: Int
+     var fileSize: Int
+     var remoteFilename: String
++    var artKey: String? = nil
++    var previewKey: String? = nil
+     var artworkData: Data?
+     var artworkPreviewData: Data?
+     var trackNumber: Int?
+@@ -88,6 +91,33 @@
+         URL.applicationSupportDirectory.appendingPathComponent("MP3SkullQueue-v2.plist")
+     }
+ 
++    nonisolated private static var artFolder: URL { queueURL.deletingLastPathComponent().appendingPathComponent("QueueArtwork") }
++    nonisolated private static func cache(_ data: Data?) throws -> String? {
++        guard let data else { return nil }
++        let name = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
++        let url = artFolder.appendingPathComponent(name)
++        if !FileManager.default.fileExists(atPath: url.path) { try data.write(to: url, options: .atomic) }
++        return name
++    }
++    private static func art(_ key: String?) -> Data? {
++        guard let key, key.count == 64, key.allSatisfy({ $0.isHexDigit }) else { return nil }
++        return try? Data(contentsOf: artFolder.appendingPathComponent(key), options: .mappedIfSafe)
++    }
++    private struct QueueIndex: Codable {
++        let keys: [String]
++    }
++    nonisolated static func decodeRows(_ data: Data) throws -> [PersistedSong] {
++        let decoder = PropertyListDecoder()
++        if let index = try? decoder.decode(QueueIndex.self, from: data) {
++            return try index.keys.map { key in
++                guard key.count == 64, key.allSatisfy({ $0.isHexDigit }) else { throw CocoaError(.fileReadCorruptFile) }
++                let bytes = try Data(contentsOf: artFolder.appendingPathComponent(key))
++                return try decoder.decode(PersistedSong.self, from: bytes)
++            }
++        }
++        return try decoder.decode([PersistedSong].self, from: data)
++    }
++    static var recoveryMessage: String?
+     @MainActor
+     static func store(_ snapshot: [PersistedSong]) {
+         let key = musicQueueKey
+@@ -97,7 +127,43 @@
+                 let encoder = PropertyListEncoder()
+                 encoder.outputFormat = .binary
+                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+-                try encoder.encode(snapshot).write(to: url, options: .atomic)
++                try FileManager.default.createDirectory(at: artFolder, withIntermediateDirectories: true)
++                let rows = try snapshot.map { item -> PersistedSong in
++                    var row = item
++                    row.artKey = try cache(item.artworkData)
++                    row.previewKey = try cache(item.artworkPreviewData)
++                    row.artworkData = nil
++                    row.artworkPreviewData = nil
++                    return row
++                }
++                let keys = try rows.map { row -> String in
++                    guard let key = try cache(encoder.encode(row)) else { throw CocoaError(.fileWriteUnknown) }
++                    return key
++                }
++                let bytes = try encoder.encode(QueueIndex(keys: keys))
++                let previous = url.appendingPathExtension("previous")
++                if let old = try? Data(contentsOf: url) {
++                    if old == bytes { return }
++                    if (try? decodeRows(old)) != nil {
++                        try old.write(to: previous, options: .atomic)
++                    }
++                }
++                try bytes.write(to: url, options: .atomic)
++                var keep = Set(rows.flatMap { [$0.artKey, $0.previewKey].compactMap { $0 } })
++                keep.formUnion(keys)
++                if let data = try? Data(contentsOf: previous), let index = try? PropertyListDecoder().decode(QueueIndex.self, from: data) {
++                    keep.formUnion(index.keys)
++                }
++                if let old = try? Data(contentsOf: previous),
++                   let other = try? decodeRows(old) {
++                    for row in other {
++                        if let key = row.artKey { keep.insert(key) }
++                        if let key = row.previewKey { keep.insert(key) }
++                    }
++                }
++                for file in (try? FileManager.default.contentsOfDirectory(at: artFolder, includingPropertiesForKeys: nil)) ?? [] where !keep.contains(file.lastPathComponent) {
++                    try? FileManager.default.removeItem(at: file)
++                }
+                 UserDefaults.standard.removeObject(forKey: key)
+             } catch {
+                 DispatchQueue.main.async {
+@@ -110,25 +176,39 @@
+ 
+     @MainActor
+     static func loadMusicQueue() -> [SongMetadata] {
++        recoveryMessage = nil
+         let persisted: [PersistedSong]
+         if FileManager.default.fileExists(atPath: queueURL.path) {
+             do {
+-                persisted = try PropertyListDecoder().decode([PersistedSong].self, from: Data(contentsOf: queueURL))
++                persisted = try decodeRows(Data(contentsOf: queueURL))
+             } catch {
+-                Logger.shared.log("[Queue] Could not read saved songs")
+-                return []
++                guard let bytes = try? Data(contentsOf: queueURL.appendingPathExtension("previous")),
++                      let recovered = try? decodeRows(bytes) else {
++                    recoveryMessage = "Could not open either queue copy. Original audio is unchanged."
++                    return []
++                }
++                recoveryMessage = "Restored the previous queue after a read error."
++                persisted = recovered
+             }
+         } else {
+             persisted = load([PersistedSong].self, forKey: musicQueueKey) ?? []
+         }
+-        return persisted.compactMap { item in
++        var missing = [String]()
++        let result: [SongMetadata] = persisted.compactMap { saved in
++            var item = saved
++            item.artworkData = item.artworkData ?? art(item.artKey)
++            item.artworkPreviewData = item.artworkPreviewData ?? art(item.previewKey)
+             var url = URL(fileURLWithPath: item.localURLPath)
+             if url.deletingLastPathComponent().lastPathComponent == MP3Import.queueDirectory.lastPathComponent {
+                 url = MP3Import.queueDirectory.appendingPathComponent(url.lastPathComponent)
+             }
+-            guard FileManager.default.fileExists(atPath: url.path) else { return nil }
++            guard FileManager.default.fileExists(atPath: url.path) else { missing.append(item.title); return nil }
+             return item.songMetadata(localURL: url)
+         }
++        if !missing.isEmpty {
++            recoveryMessage = (recoveryMessage ?? "") + " Missing \(missing.count) audio files. Re-add " + missing.prefix(5).joined(separator: ", ")
++        }
++        return result
+     }
+ 
+     static func clearMusicQueue() {
+--- a/MusicManager/SettingsView.swift
++++ b/MusicManager/SettingsView.swift
+@@ -384,7 +384,7 @@
+                         DisclosureGroup {
+                             VStack(alignment: .leading, spacing: 10) {
+                                 Text("1. Ensure you are connected to your Local Tunnel VPN (e.g., StosVPN, LocalDev VPN).")
+-                                Text("2. If connected after opening the app, press 'Retry' next to the 'Connecting' status.")
++                                Text("2. If the connection is still pending, check LocalDevVPN and refresh the connection.")
+                                 Text("3. Go to the Music tab.")
+                                 Text("4. Tap 'Add Songs' to select your audio files.")
+                                 Text("5. Tap 'Inject to Device' to sync them to your library.")
+@@ -430,7 +430,7 @@
+                                 Text("• Artwork Disappeared?")
+                                 Text("  Restart the music app to refresh the cache.")
+                                 Text("• Song Not Injected?")
+-                                Text("  To prevent artwork mix-ups, 'Unknown' songs are skipped in batches. Inject them individually to add them.")
++                                Text("  Songs without reliable matches keep their local tags. Use Music tools to identify them or edit a batch.")
+                             }
+                             .font(.callout)
+                             .foregroundColor(.secondary)
+@@ -676,7 +676,7 @@
+                 }
+             }
+         } message: {
+-            Text("This will permanently delete your Music library database and playlists from the device. This action cannot be undone.")
++            Text("MP3 Skull will create a full backup and check the database before resetting your library and playlists. Keep the app open until it finishes.")
+         }
+         .onAppear {
+             if downloadSearchProvider == DownloadSearchProviderOption.tidal.rawValue || downloadSearchProvider == DownloadSearchProviderOption.spotify.rawValue {
+--- a/MusicManager/SmartPlaylistBuilderView.swift
++++ b/MusicManager/SmartPlaylistBuilderView.swift
+@@ -11,8 +11,13 @@
+ 
+     let kind: Kind
+     let values: [String]
++    var additional: [SmartPlaylistRule]? = nil
+ 
+     func matchingSongs(in songs: [DeviceManager.ExportableSongInfo]) -> [DeviceManager.ExportableSongInfo] {
++        if let additional, !additional.isEmpty {
++            let first = SmartPlaylistRule(kind: kind, values: values).matchingSongs(in: songs)
++            return additional.reduce(first) { $1.matchingSongs(in: $0) }
++        }
+         switch kind {
+         case .genre:
+             let set = Set(values)
+@@ -173,23 +178,15 @@
+     }
+ 
+     private var currentRule: SmartPlaylistRule? {
+-        switch ruleType {
+-        case .genre:
+-            guard !selectedGenres.isEmpty else { return nil }
+-            return SmartPlaylistRule(kind: .genre, values: Array(selectedGenres))
+-        case .artist:
+-            guard !selectedArtists.isEmpty else { return nil }
+-            return SmartPlaylistRule(kind: .artist, values: Array(selectedArtists))
+-        case .decade:
+-            guard !selectedDecades.isEmpty else { return nil }
+-            return SmartPlaylistRule(kind: .decade, values: selectedDecades.map { "\($0)" })
+-        case .format:
+-            guard !selectedFormats.isEmpty else { return nil }
+-            return SmartPlaylistRule(kind: .fileFormat, values: Array(selectedFormats))
+-        case .explicitRating:
+-            guard !selectedExplicitChoices.isEmpty else { return nil }
+-            return SmartPlaylistRule(kind: .explicitRating, values: selectedExplicitChoices.map { "\($0.ratingValue)" })
+-        }
++        var rules = [SmartPlaylistRule]()
++        if !selectedGenres.isEmpty { rules.append(.init(kind: .genre, values: selectedGenres.sorted())) }
++        if !selectedArtists.isEmpty { rules.append(.init(kind: .artist, values: selectedArtists.sorted())) }
++        if !selectedDecades.isEmpty { rules.append(.init(kind: .decade, values: selectedDecades.map { String($0) }.sorted())) }
++        if !selectedFormats.isEmpty { rules.append(.init(kind: .fileFormat, values: selectedFormats.sorted())) }
++        if !selectedExplicitChoices.isEmpty { rules.append(.init(kind: .explicitRating, values: selectedExplicitChoices.map { String($0.ratingValue) }.sorted())) }
++        guard var first = rules.first else { return nil }
++        first.additional = Array(rules.dropFirst())
++        return first
+     }
+ 
+     private var matchingSongs: [DeviceManager.ExportableSongInfo] {
+@@ -228,6 +225,15 @@
+ 
+                 VStack(spacing: 0) {
+                     ruleTypeSwitcher
++                    if let rule = currentRule {
++                        Button("Clear all filters (\(1 + (rule.additional?.count ?? 0)) combined)") {
++                            selectedGenres.removeAll()
++                            selectedDecades.removeAll()
++                            selectedFormats.removeAll()
++                            selectedArtists.removeAll()
++                            selectedExplicitChoices.removeAll()
++                        }.font(.caption).padding(.vertical, 6)
++                    }
+ 
+                     if ruleType.usesSearch {
+                         searchField
+@@ -293,11 +299,6 @@
+             .toolbarBackground(pageBackground, for: .navigationBar)
+             .toolbarColorScheme(colorScheme == .dark ? .dark : .light, for: .navigationBar)
+             .onChange(of: ruleType) { _ in
+-                selectedGenres.removeAll()
+-                selectedArtists.removeAll()
+-                selectedDecades.removeAll()
+-                selectedFormats.removeAll()
+-                selectedExplicitChoices.removeAll()
+                 searchText = ""
+             }
+             .toolbar {
+--- a/MusicManager/SongMetadata.swift
++++ b/MusicManager/SongMetadata.swift
+@@ -1088,9 +1088,9 @@
+     }
+ 
+     static func fetchLyricsFromLRCLIB(title: String, artist: String, album: String, durationMs: Int) async -> String? {
+-        let titleEnc = title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+-        let artistEnc = artist.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+-        let albumEnc = album.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
++        let titleEnc = title.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
++        let artistEnc = artist.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
++        let albumEnc = album.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+         let durationSec = durationMs / 1000
+         
+         let urlString = "https://lrclib.net/api/get?artist_name=\(artistEnc)&track_name=\(titleEnc)&album_name=\(albumEnc)&duration=\(durationSec)"
+@@ -1104,6 +1104,7 @@
+             guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+             
+             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
++            if let timed = json?["syncedLyrics"] as? String, !timed.isEmpty { return timed }
+             let lyrics = (json?["plainLyrics"] as? String) ?? (json?["syncedLyrics"] as? String)
+             
+             if let l = lyrics, !l.isEmpty {
+@@ -2043,6 +2044,7 @@
+ struct iTunesSong: Codable, Identifiable {
+     var id: Int { trackId ?? Int.random(in: 0...Int.max) }
+     let trackId: Int?
++    var trackTimeMillis: Int? = nil
+     let trackName: String?
+     let artistName: String?
+     let collectionName: String?
+@@ -2128,42 +2130,28 @@
+     static func enrichWithiTunesMetadata(_ song: SongMetadata) async -> SongMetadata {
+         Logger.shared.log("[SongMetadata] Searching iTunes for: \(song.artist) - \(song.title)")
+         
+-        let query = "\(song.artist) \(song.title)"
++        guard TrackPolicy.searchable(song.title), !UserDefaults.standard.bool(forKey: "localQueueOnly") else { return song }
++        let query = "\(TrackPolicy.clean(song.artist)) \(TrackPolicy.clean(song.title))"
+         let results = await searchiTunes(query: query)
+         
+         
+-        var bestMatch: iTunesSong?
+-        
+-        for match in results {
+-            guard let remoteArtist = match.artistName,
+-                  let remoteTitle = match.trackName else { continue }
+-            
+-            
+-            if song.artist != "Unknown Artist" {
+-                let localNorm = song.artist.lowercased().filter { !$0.isPunctuation }
+-                let remoteNorm = remoteArtist.lowercased().filter { !$0.isPunctuation }
+-                
+-                
+-                if localNorm.contains(remoteNorm) || remoteNorm.contains(localNorm) {
+-                    bestMatch = match
+-                    Logger.shared.log("[SongMetadata] ✓ Validated match: \(remoteTitle) by \(remoteArtist)")
+-                    break 
+-                } else {
+-                    Logger.shared.log("[SongMetadata] x Rejected match: \(remoteTitle) by \(remoteArtist) (Artist mismatch)")
+-                }
+-            } else {
+-                
+-                bestMatch = match
+-                break
+-            }
+-        }
+-        
++        let bestMatch = results.first {
++            TrackPolicy.score(song.title, song.artist, song.durationMs, $0.trackName ?? "", $0.artistName ?? "", $0.trackTimeMillis) > 0
++        }
+         guard let match = bestMatch else {
+             Logger.shared.log("[SongMetadata] No valid iTunes match found after filtering.")
+             return song
+         }
+         
+         var enrichedSong = await applyiTunesMatch(match, to: song)
++        if TrackPolicy.key(song.title) == TrackPolicy.key(match.trackName ?? "") {
++            enrichedSong.title = song.title
++            enrichedSong.artist = song.artist
++        }
++        if song.album != "Unknown Album" && !song.album.isEmpty { enrichedSong.album = song.album }
++        if song.durationMs > 0 { enrichedSong.durationMs = song.durationMs }
++        if let art = song.artworkData { enrichedSong.artworkData = art }
++        if let lyrics = song.lyrics { enrichedSong.lyrics = lyrics }
+         
+         if UserDefaults.standard.bool(forKey: "appleRichMetadata") {
+             enrichedSong = await matchAppleMusicMetadata(enrichedSong)
+@@ -2174,10 +2162,19 @@
+     
+     static func enrichWithAppleMusicMetadata(_ song: SongMetadata) async -> SongMetadata {
+         Logger.shared.log("[SongMetadata] Performing full Apple Music fetch for: \(song.artist) - \(song.title)")
+-        let query = "\(song.artist) \(song.title)"
+-
+-        if let amsMatch = await AppleMusicAPI.shared.searchSong(query: query, albumHint: song.album) {
+-            let enriched = await applyAppleMusicMatch(amsMatch, to: song)
++        guard TrackPolicy.searchable(song.title), !UserDefaults.standard.bool(forKey: "localQueueOnly") else { return song }
++        let query = "\(TrackPolicy.clean(song.artist)) \(TrackPolicy.clean(song.title))"
++
++        if let amsMatch = await AppleMusicAPI.shared.searchSong(query: query, expected: song) {
++            var enriched = await applyAppleMusicMatch(amsMatch, to: song)
++            if TrackPolicy.key(song.title) == TrackPolicy.key(amsMatch.attributes.name) {
++                enriched.title = song.title
++                enriched.artist = song.artist
++            }
++            if song.album != "Unknown Album" && !song.album.isEmpty { enriched.album = song.album }
++            if song.durationMs > 0 { enriched.durationMs = song.durationMs }
++            if let art = song.artworkData { enriched.artworkData = art }
++            if let lyrics = song.lyrics { enriched.lyrics = lyrics }
+             Logger.shared.log("[SongMetadata] ✓ Apple Music match (\(enriched.appleMetadataMatchTier)): \(enriched.title) (\(enriched.storeId))")
+             return enriched
+         }
+@@ -2200,12 +2197,21 @@
+     }
+     
+     static func matchAppleMusicMetadata(_ song: SongMetadata) async -> SongMetadata {
+-        let query = "\(song.artist) \(song.title)"
++        guard TrackPolicy.searchable(song.title), !UserDefaults.standard.bool(forKey: "localQueueOnly") else { return song }
++        let query = "\(TrackPolicy.clean(song.artist)) \(TrackPolicy.clean(song.title))"
+         Logger.shared.log("[SongMetadata] 🔍 Shadow-searching Apple Music for rich metadata: '\(query)'")
+ 
+-        if let amsMatch = await AppleMusicAPI.shared.searchSong(query: query, albumHint: song.album) {
++        if let amsMatch = await AppleMusicAPI.shared.searchSong(query: query, expected: song) {
+             Logger.shared.log("[SongMetadata] ✨ Found Apple Music Server Match: \(amsMatch.attributes.name) by \(amsMatch.attributes.artistName) (ID: \(amsMatch.id))")
+-            let enriched = await applyAppleMusicMatch(amsMatch, to: song)
++            var enriched = await applyAppleMusicMatch(amsMatch, to: song)
++            if TrackPolicy.key(song.title) == TrackPolicy.key(amsMatch.attributes.name) {
++                enriched.title = song.title
++                enriched.artist = song.artist
++            }
++            if song.album != "Unknown Album" && !song.album.isEmpty { enriched.album = song.album }
++            if song.durationMs > 0 { enriched.durationMs = song.durationMs }
++            if let art = song.artworkData { enriched.artworkData = art }
++            if let lyrics = song.lyrics { enriched.lyrics = lyrics }
+             Logger.shared.log("[SongMetadata] ✨ Rich Apple metadata tier: \(enriched.appleMetadataMatchTier) for \(enriched.title)")
+             return enriched
+         } else {
+@@ -2216,6 +2222,7 @@
+     }
+ 
+     static func enrichDownloadedSong(_ initialSong: SongMetadata, sourceTrack: DownloadTrack? = nil) async -> SongMetadata {
++        if UserDefaults.standard.bool(forKey: "localQueueOnly") { return initialSong }
+         var song = initialSong
+ 
+         if let sourceTrack {
+@@ -2504,13 +2511,24 @@
+     
+     static func enrichWithDeezerMetadata(_ song: SongMetadata) async -> SongMetadata {
+         Logger.shared.log("[SongMetadata] Searching Deezer for: \(song.artist) - \(song.title)")
+-        let query = "\(song.artist) \(song.title)"
++        guard TrackPolicy.searchable(song.title), !UserDefaults.standard.bool(forKey: "localQueueOnly") else { return song }
++        let query = "\(TrackPolicy.clean(song.artist)) \(TrackPolicy.clean(song.title))"
+         let results = await searchDeezer(query: query)
+         
+         var enrichedSong = song
+-        if let firstMatch = results.first {
++        if let firstMatch = results.first(where: {
++            TrackPolicy.score(song.title, song.artist, song.durationMs, $0.title, $0.artist.name, $0.duration * 1000) > 0
++        }) {
+              Logger.shared.log("[SongMetadata] ✓ Deezer match: \(firstMatch.title) by \(firstMatch.artist.name)")
+              enrichedSong = await applyDeezerMatch(firstMatch, to: song)
++             if TrackPolicy.key(song.title) == TrackPolicy.key(firstMatch.title) {
++                 enrichedSong.title = song.title
++                 enrichedSong.artist = song.artist
++             }
++             if song.album != "Unknown Album" && !song.album.isEmpty { enrichedSong.album = song.album }
++             if song.durationMs > 0 { enrichedSong.durationMs = song.durationMs }
++             if let art = song.artworkData { enrichedSong.artworkData = art }
++             if let lyrics = song.lyrics { enrichedSong.lyrics = lyrics }
+         }
+         
+         if UserDefaults.standard.bool(forKey: "appleRichMetadata") {
+@@ -2792,17 +2810,21 @@
+         return await searchSongsViaPublicSearch(query: query, limit: limit, offset: offset)
+     }
+ 
+-    func searchSong(query: String, albumHint: String? = nil) async -> AppleMusicSong? {
+-        let candidates: [AppleMusicSong]
+-        if let albumHint, !albumHint.isEmpty, albumHint != "Unknown Album" {
+-            candidates = await searchSongs(query: query, limit: 5, offset: 0)
+-        } else {
+-            candidates = await searchSongs(query: query, limit: 1, offset: 0)
+-        }
+-
+-        guard let song = Self.bestMatch(for: candidates, albumHint: albumHint) else {
+-            return nil
+-        }
++    func searchSong(query: String, expected: SongMetadata) async -> AppleMusicSong? {
++        let candidates = await searchSongs(query: query, limit: 10, offset: 0)
++        var winner: AppleMusicSong?
++        var highest = 0
++        for candidate in candidates {
++            let a = candidate.attributes
++            let score = TrackPolicy.score(expected.title, expected.artist, expected.durationMs, a.name, a.artistName, a.durationInMillis)
++            guard score > 0 else { continue }
++            let bonus = TrackPolicy.key(expected.album) == TrackPolicy.key(a.albumName ?? "") ? 5 : 0
++            if score + bonus > highest {
++                highest = score + bonus
++                winner = candidate
++            }
++        }
++        guard let song = winner else { return nil }
+ 
+         if song.attributes.audioTraits != nil || song.attributes.trackNumber != nil {
+             return song
+@@ -2813,23 +2835,6 @@
+         }
+ 
+         return song
+-    }
+-
+-    private static func bestMatch(for candidates: [AppleMusicSong], albumHint: String?) -> AppleMusicSong? {
+-        guard let albumHint, !albumHint.isEmpty, albumHint != "Unknown Album" else {
+-            return candidates.first
+-        }
+-
+-        let normalizedHint = albumHint.lowercased().filter { !$0.isPunctuation }
+-        if let albumMatch = candidates.first(where: { candidate in
+-            guard let candidateAlbum = candidate.attributes.albumName else { return false }
+-            let normalizedCandidate = candidateAlbum.lowercased().filter { !$0.isPunctuation }
+-            return normalizedCandidate.contains(normalizedHint) || normalizedHint.contains(normalizedCandidate)
+-        }) {
+-            return albumMatch
+-        }
+-
+-        return candidates.first
+     }
+ 
+     func fetchSong(id: String, urlHint: String? = nil) async -> AppleMusicSong? {
+--- a/MusicManager/iDeviceManager.swift
++++ b/MusicManager/iDeviceManager.swift
+@@ -42,7 +42,7 @@
+ }
+ 
+ 
+-private let BUILD_VERSION = "v2.5.2 (15)"
++private let BUILD_VERSION = "v2.6.0 (16)"
+ private let DEVICE_HOST = "10.7.0.1"
+ private let RP_PAIRING_PORT: UInt16 = 49152
+ 
+@@ -1248,7 +1248,15 @@
+     
+     
+     
+-    func deleteMediaLibrary(completion: @escaping (Bool) -> Void) {
++    func deleteMediaLibrary(completion callback: @escaping (Bool) -> Void) {
++        guard let completion = transferGate.begin(callback) else { callback(false); return }
++        makeSnapshot(forceFullBackup: true) { success, _ in
++            guard success else { completion(false); return }
++            self.resetVerifiedLibrary(completion: completion)
++        }
++    }
++
++    private func resetVerifiedLibrary(completion: @escaping (Bool) -> Void) {
+         Logger.shared.log("[DeviceManager] DELETING MEDIA LIBRARY (NUKE)...")
+         
+         DispatchQueue.global(qos: .userInitiated).async {
+@@ -1269,23 +1277,25 @@
+             
+             
+             let iTunesPath = "/iTunes_Control/iTunes"
+-            Logger.shared.log("[DeviceManager] Removing \(iTunesPath) and all contents...")
+-            
+-            
+-
+-            _ = afc_remove_path_and_contents(afc, iTunesPath)
+-            
+-            
+-            Logger.shared.log("[DeviceManager] Recreating \(iTunesPath)...")
+-            _ = afc_make_directory(afc, iTunesPath)
+-            
+-            
+-             _ = afc_make_directory(afc, "/iTunes_Control/iTunes/Artwork")
+-             _ = afc_make_directory(afc, "/iTunes_Control/iTunes/Artwork/Originals")
+-            
+-            afc_client_free(afc)
+-
+-            
++            defer { afc_client_free(afc) }
++            let archived = "/iTunes_Control/reset-" + UUID().uuidString
++            guard afc_rename_path(afc, iTunesPath, archived) == nil else { completion(false); return }
++            for component in ["", "/Artwork", "/Artwork/Originals"] {
++                if afc_make_directory(afc, iTunesPath + component) != nil {
++                    let failed = archived + "-partial"
++                    _ = afc_rename_path(afc, iTunesPath, failed)
++                    if afc_rename_path(afc, archived, iTunesPath) != nil {
++                        Logger.shared.log("[Reset] Rollback failed. Restore the verified snapshot.")
++                    }
++                    completion(false)
++                    return
++                }
++            }
++            guard afc_remove_path_and_contents(afc, archived) == nil else {
++                Logger.shared.log("[Reset] Could not clean up archived database")
++                completion(false)
++                return
++            }
+             self.sendSyncFinishedNotification()
+             Logger.shared.log("[DeviceManager] Library nuke complete.")
+             completion(true)
+@@ -1293,6 +1303,39 @@
+     }
+     
+     func createDatabaseSnapshot(forceDbOnly: Bool = false, forceFullBackup: Bool = false, progress: SnapshotProgressHandler? = nil, completion: @escaping (Bool, String) -> Void) {
++        guard let done = reserveLibrary(completion) else { return }
++        makeSnapshot(forceDbOnly: forceDbOnly, forceFullBackup: forceFullBackup, progress: progress, completion: done)
++    }
++
++    private func validLibrary(_ url: URL) -> Bool {
++        var db: OpaquePointer?
++        defer { sqlite3_close(db) }
++        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return false }
++        var stmt: OpaquePointer?
++        defer { sqlite3_finalize(stmt) }
++        guard sqlite3_prepare_v2(db, "SELECT count(*) FROM item", -1, &stmt, nil) == SQLITE_OK,
++              sqlite3_step(stmt) == SQLITE_ROW else { return false }
++        sqlite3_finalize(stmt)
++        stmt = nil
++        guard sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &stmt, nil) == SQLITE_OK,
++              sqlite3_step(stmt) == SQLITE_ROW, let result = sqlite3_column_text(stmt, 0) else { return false }
++        return String(cString: result) == "ok"
++    }
++
++    private func reserveLibrary(_ callback: @escaping (Bool,String) -> Void) -> ((Bool,String) -> Void)? {
++        guard let release = transferGate.begin({ _ in }) else {
++            callback(false, "Library busy. Wait for the current operation to finish.")
++            return nil
++        }
++        UserDefaults.standard.set("Library update or backup", forKey: "unfinishedMusicWrite")
++        return { ok, message in
++            UserDefaults.standard.removeObject(forKey: "unfinishedMusicWrite")
++            release(ok)
++            callback(ok, message)
++        }
++    }
++
++    private func makeSnapshot(forceDbOnly: Bool = false, forceFullBackup: Bool = false, progress: SnapshotProgressHandler? = nil, completion: @escaping (Bool, String) -> Void) {
+         Logger.shared.log("[Backup] Creating database snapshot...")
+ 
+         DispatchQueue.global(qos: .userInitiated).async {
+@@ -1315,17 +1358,9 @@
+             formatter.dateFormat = "yyyyMMdd_HHmmss"
+             let stamp = formatter.string(from: Date())
+ 
+-            let folder = root.appendingPathComponent("snapshot_\(stamp)", isDirectory: true)
+-            
+-            if let existing = try? FileManager.default.contentsOfDirectory(
+-                at: root,
+-                includingPropertiesForKeys: nil,
+-                options: [.skipsHiddenFiles]
+-            ) {
+-                for entry in existing where entry.hasDirectoryPath && entry.lastPathComponent.hasPrefix("snapshot_") {
+-                    try? FileManager.default.removeItem(at: entry)
+-                }
+-            }
++            let finalURL = root.appendingPathComponent("snapshot_\(stamp)-\(UUID().uuidString.prefix(6))")
++            let folder = root.appendingPathComponent(".building-\(UUID().uuidString)")
++            defer { try? FileManager.default.removeItem(at: folder) }
+             
+             do {
+                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+@@ -1433,13 +1468,20 @@
+                 Logger.shared.log("[Backup] Full backup: wrote \(playlistCount) playlist file(s)")
+             }
+ 
++            guard self.validLibrary(folder.appendingPathComponent("MediaLibrary.sqlitedb")) else {
++                completion(false, "Snapshot database failed verification.")
++                return
++            }
++            do { try FileManager.default.moveItem(at: folder, to: finalURL) }
++            catch { completion(false, error.localizedDescription); return }
+             progress?("Backup complete.", 1)
+-            Logger.shared.log("[Backup] Snapshot complete: \(folder.lastPathComponent) (\(saved.count) files)")
+-            completion(true, fullBackupEnabled ? "Full snapshot created: \(folder.lastPathComponent)" : "Snapshot created: \(folder.lastPathComponent)")
+-        }
+-    }
+-
+-    func restoreDatabaseSnapshot(named folderName: String, progress: SnapshotProgressHandler? = nil, completion: @escaping (Bool, String) -> Void) {
++            Logger.shared.log("[Backup] Snapshot complete: \(finalURL.lastPathComponent) (\(saved.count) files)")
++            completion(true, fullBackupEnabled ? "Full snapshot created: \(finalURL.lastPathComponent)" : "Snapshot created: \(finalURL.lastPathComponent)")
++        }
++    }
++
++    func restoreDatabaseSnapshot(named folderName: String, progress: SnapshotProgressHandler? = nil, completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         Logger.shared.log("[Backup] Restoring snapshot: \(folderName)")
+         
+         DispatchQueue.global(qos: .userInitiated).async {
+@@ -1460,7 +1502,8 @@
+         }
+     }
+ 
+-    func restoreDatabaseSnapshot(from externalURL: URL, progress: SnapshotProgressHandler? = nil, completion: @escaping (Bool, String) -> Void) {
++    func restoreDatabaseSnapshot(from externalURL: URL, progress: SnapshotProgressHandler? = nil, completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         Logger.shared.log("[Backup] Restoring snapshot from imported folder: \(externalURL.lastPathComponent)")
+ 
+         DispatchQueue.global(qos: .userInitiated).async {
+@@ -1540,7 +1583,8 @@
+         }
+     }
+ 
+-    func deleteDatabaseSnapshot(named folderName: String, completion: @escaping (Bool, String) -> Void) {
++    func deleteDatabaseSnapshot(named folderName: String, completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         DispatchQueue.global(qos: .userInitiated).async {
+             let root = self.snapshotsDirectoryURL
+             let needsSecurityScope = root.startAccessingSecurityScopedResource()
+@@ -1563,7 +1607,8 @@
+         }
+     }
+     
+-    func runDatabaseRepairDoctor(progress: @escaping (String, Double?) -> Void, completion: @escaping (Bool, String) -> Void) {
++    func runDatabaseRepairDoctor(approved: String? = nil, progress: @escaping (String, Double?) -> Void, completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         let token = beginRepairOperation()
+         progress("Connecting to device...", 0.05)
+         startHeartbeat(forceReconnect: true) { success in
+@@ -1577,12 +1622,13 @@
+             }
+ 
+             DispatchQueue.global(qos: .userInitiated).async {
+-                self.executeDatabaseRepairDoctor(operationToken: token, progress: progress, completion: completion)
+-            }
+-        }
+-    }
+-
+-    func fixAlphabeticalOrdering(progress: @escaping (String) -> Void, completion: @escaping (Bool, String) -> Void) {
++                self.executeDatabaseRepairDoctor(operationToken: token, approved: approved, progress: progress, completion: completion)
++            }
++        }
++    }
++
++    func fixAlphabeticalOrdering(progress: @escaping (String) -> Void, completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         let operationToken = beginRepairOperation()
+         DispatchQueue.global(qos: .userInitiated).async {
+             guard self.ensureActiveTransport(reason: "repairing alphabetical song ordering") else {
+@@ -1658,13 +1704,14 @@
+         }
+     }
+     
+-    private func executeDatabaseRepairDoctor(operationToken: UUID, progress: @escaping (String, Double?) -> Void, completion: @escaping (Bool, String) -> Void) {
++    private func executeDatabaseRepairDoctor(operationToken: UUID, approved: String?, progress: @escaping (String, Double?) -> Void, completion: @escaping (Bool, String) -> Void) {
++        if approved != nil {
+         progress("Creating database backup...", 0.1)
+         
+         let backupSem = DispatchSemaphore(value: 0)
+         var backupMsg = ""
+         var backupSuccess = false
+-        self.createDatabaseSnapshot(forceDbOnly: true, progress: { status, prog in
++        self.makeSnapshot(forceFullBackup: true, progress: { status, prog in
+             progress("Backup: \(status)", prog != nil ? 0.1 + (prog! * 0.1) : nil)
+         }) { ok, msg in
+             backupSuccess = ok
+@@ -1676,6 +1723,7 @@
+         guard backupSuccess else {
+             completion(false, "Backup failed: \(backupMsg). Aborting repair for safety.")
+             return
++        }
+         }
+ 
+         if isRepairOperationCancelled(operationToken) {
+@@ -1920,6 +1968,20 @@
+             completion(false, "The database index is empty but files exist. Nothing was removed.")
+             return
+         }
++        let changes = [
++            ("Missing track records", ghostItemPids.map { String($0) }.sorted()),
++            ("Unreferenced audio", orphanedAudioPaths.sorted()),
++            ("Unreferenced artwork", orphanedArtworkPaths.sorted()),
++            ("Missing artwork records", invalidArtworkTokens.sorted())
++        ]
++        let preview = changes.map { pair in
++            "\(pair.0) (\(pair.1.count))\n" + pair.1.joined(separator: "\n")
++        }.joined(separator: "\n\n")
++        guard let approved else { completion(true, preview); return }
++        guard approved == preview else {
++            completion(false, "Repair list changed. Scan again before applying.")
++            return
++        }
+         progress("Cleaning database records...", 0.85)
+         var repairedDBData: Data? = nil
+         let repairResult = self.withStagedMediaLibrary(dbData: databaseData, walData: walData, shmData: shmData, label: "repair_doctor_write") { localDBURL -> Bool in
+@@ -2043,6 +2105,7 @@
+         let dbLocal = snapshotDir.appendingPathComponent("MediaLibrary.sqlitedb")
+         let fullBackupRoot = snapshotDir.appendingPathComponent(snapshotFullBackupDirectory, isDirectory: true)
+ 
++        guard validLibrary(dbLocal) else { completion(false, "Database failed verification."); return }
+         if fm.fileExists(atPath: fullBackupRoot.path) {
+             restoreFullITunesBackupCopy(fullBackupRoot, progress: progress, completion: completion)
+             return
+@@ -2175,11 +2238,19 @@
+         ]
+ 
+         var remoteFiles: [String] = []
++        var complete = true
+         for remoteRoot in roots {
+-            remoteFiles.append(contentsOf: listRemoteFilesForBackup(afc: afc, remotePath: remoteRoot))
+-        }
+-
+-        guard !remoteFiles.isEmpty else {
++            var info = AfcFileInfo()
++            if let error = afc_get_file_info(afc, remoteRoot, &info) {
++                idevice_error_free(error)
++                if remoteRoot.hasSuffix("/Ringtones") { continue }
++                return (false, "Unable to inspect " + remoteRoot)
++            }
++            afc_file_info_free(&info)
++            remoteFiles.append(contentsOf: listRemoteFilesForBackup(afc: afc, remotePath: remoteRoot, complete: &complete))
++        }
++
++        guard complete, !remoteFiles.isEmpty else {
+             try? fm.removeItem(at: backupRoot)
+             return (false, "No files found for full backup")
+         }
+@@ -2192,9 +2263,9 @@
+             copied += copyRemoteFileToLocal(afc: afc, remotePath: remotePath, localURL: localURL)
+         }
+ 
+-        guard copied > 0 else {
++        guard copied == remoteFiles.count, validLibrary(backupRoot.appendingPathComponent("iTunes_Control/iTunes/MediaLibrary.sqlitedb")) else {
+             try? fm.removeItem(at: backupRoot)
+-            return (false, "No files found for full backup")
++            return (false, "Incomplete backup: \(copied) of \(remoteFiles.count) files")
+         }
+ 
+         progress?("Full backup copy saved.", 0.98)
+@@ -2219,27 +2290,53 @@
+         }
+         defer { afc_client_free(afc) }
+ 
+-        progress?("Clearing device iTunes folders...", 0.28)
+-        for path in ["/iTunes_Control/iTunes", "/iTunes_Control/Music", "/iTunes_Control/Ringtones"] {
+-            _ = afc_remove_path_and_contents(afc, path)
+-        }
+-        _ = afc_make_directory(afc, "/iTunes_Control")
+-
+-        let localITunesControl = backupRoot.appendingPathComponent("iTunes_Control", isDirectory: true)
+-        let filesToRestore = localFilesForBackupRestore(under: localITunesControl)
+-        let restored = uploadLocalTreeToRemote(
+-            afc: afc,
+-            localURL: localITunesControl,
+-            remotePath: "/iTunes_Control",
+-            progress: { uploaded, _ in
+-                let total = max(filesToRestore.count, 1)
+-                progress?("Restoring full backup files \(min(uploaded, total))/\(total)...", 0.34 + (Double(min(uploaded, total)) / Double(total) * 0.58))
+-            }
+-        )
+-
+-        guard restored > 0 else {
+-            completion(false, "No files restored from full backup")
++        let control = backupRoot.appendingPathComponent("iTunes_Control")
++        guard validLibrary(control.appendingPathComponent("iTunes/MediaLibrary.sqlitedb")) else {
++            completion(false, "The full backup database is invalid.")
+             return
++        }
++        let roots = ["Music", "Ringtones", "iTunes"].filter { FileManager.default.fileExists(atPath: control.appendingPathComponent($0).path) }
++        let stage = "/iTunes_Control/restore-" + UUID().uuidString
++        guard afc_make_directory(afc, stage) == nil else { completion(false, "Cannot create restore staging folder."); return }
++        var keepStage = false
++        defer { if !keepStage { _ = afc_remove_path_and_contents(afc, stage) } }
++        var restored = 0
++        for root in roots {
++            let source = control.appendingPathComponent(root)
++            let expected = localFilesForBackupRestore(under: source)
++            guard !expected.isEmpty else { completion(false, "Backup folder is empty. Original library retained."); return }
++            let count = uploadLocalTreeToRemote(afc: afc, localURL: source, remotePath: stage + "/" + root) { n, _ in
++                progress?("Staging \(root) \(n)/\(expected.count)", nil)
++            }
++            guard count == expected.count else { completion(false, "Incomplete upload. Original library retained."); return }
++            restored += count
++        }
++        var changes = [(String, String?, String)]()
++        func reverse() {
++            for (live, old, temp) in changes.reversed() {
++                if afc_rename_path(afc, live, temp) != nil { keepStage = true; continue }
++                if let old, afc_rename_path(afc, old, live) != nil { keepStage = true }
++            }
++        }
++        for root in roots {
++            let live = "/iTunes_Control/" + root
++            let old = stage + "/old-" + root
++            let temp = stage + "/" + root
++            var info = AfcFileInfo()
++            let exists = afc_get_file_info(afc, live, &info) == nil
++            if exists { afc_file_info_free(&info) }
++            if exists && afc_rename_path(afc, live, old) != nil {
++                reverse()
++                completion(false, "Cannot archive \(root). Check recovery folder \(stage).")
++                return
++            }
++            if afc_rename_path(afc, temp, live) != nil {
++                if exists && afc_rename_path(afc, old, live) != nil { keepStage = true }
++                reverse()
++                completion(false, keepStage ? "Restore interrupted. Recovery files in \(stage)" : "Restore rolled back.")
++                return
++            }
++            changes.append((live, exists ? old : nil, temp))
+         }
+ 
+         self.sendSyncFinishedNotification()
+@@ -2248,10 +2345,11 @@
+         completion(true, "Full snapshot restored. Restart Music if it is still cached.")
+     }
+ 
+-    private func listRemoteFilesForBackup(afc: AfcClientHandle, remotePath: String) -> [String] {
++    private func listRemoteFilesForBackup(afc: AfcClientHandle, remotePath: String, complete: inout Bool) -> [String] {
+         var info = AfcFileInfo()
+         let infoErr = afc_get_file_info(afc, remotePath, &info)
+         guard infoErr == nil else {
++            complete = false
+             return []
+         }
+         defer { afc_file_info_free(&info) }
+@@ -2265,6 +2363,7 @@
+         var count: Int = 0
+         let listErr = afc_list_directory(afc, remotePath, &entries, &count)
+         guard listErr == nil, let entries else {
++            complete = false
+             return []
+         }
+         defer { free(entries) }
+@@ -2274,7 +2373,7 @@
+             guard let ptr = entries[index] else { continue }
+             let name = String(cString: ptr)
+             guard name != "." && name != ".." else { continue }
+-            files.append(contentsOf: listRemoteFilesForBackup(afc: afc, remotePath: "\(remotePath)/\(name)"))
++            files.append(contentsOf: listRemoteFilesForBackup(afc: afc, remotePath: "\(remotePath)/\(name)", complete: &complete))
+         }
+         return files
+     }
+@@ -2292,6 +2391,14 @@
+         var dataPtr: UnsafeMutablePointer<UInt8>?
+         var length: Int = 0
+         let readErr = afc_file_read_entire(file, &dataPtr, &length)
++        if readErr == nil && length == 0 {
++            if let dataPtr { afc_file_read_data_free(dataPtr, length) }
++            do {
++                try fm.createDirectory(at: localURL.deletingLastPathComponent(), withIntermediateDirectories: true)
++                try Data().write(to: localURL)
++                return 1
++            } catch { return 0 }
++        }
+         guard readErr == nil, let dataPtr, length > 0 else {
+             return 0
+         }
+@@ -2318,6 +2425,7 @@
+             return 0
+         }
+ 
++        if (try? localURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != false { return 0 }
+         if values.isDirectory == true {
+             _ = afc_make_directory(afc, remotePath)
+             guard let entries = try? fm.contentsOfDirectory(at: localURL, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else {
+@@ -2337,27 +2445,12 @@
+             return uploaded
+         }
+ 
+-        guard values.isRegularFile == true,
+-              let data = try? Data(contentsOf: localURL) else {
+-            return 0
+-        }
+-
+-        _ = afc_make_directory(afc, (remotePath as NSString).deletingLastPathComponent)
+-        _ = afc_remove_path(afc, remotePath)
+-
+-        var file: AfcFileHandle?
+-        afc_file_open(afc, remotePath, AfcWrOnly, &file)
+-        guard let file else {
+-            return 0
+-        }
+-        defer { afc_file_close(file) }
+-
+-        data.withUnsafeBytes { buffer in
+-            if let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+-                afc_file_write(file, base, data.count)
+-            }
+-        }
+-
++        guard values.isRegularFile == true else { return 0 }
++        if (try? localURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) == 0 {
++            var empty: AfcFileHandle?
++            guard afc_file_open(afc, remotePath, AfcWrOnly, &empty) == nil, let empty else { return 0 }
++            afc_file_close(empty)
++        } else if !uploadFileToDevice(localURL: localURL, remotePath: remotePath, afc: afc) { return 0 }
+         uploadedCount += 1
+         progress?(uploadedCount, remotePath)
+         return 1
+@@ -2559,14 +2652,14 @@
+             guard !songs.isEmpty else { continue }
+ 
+             var m3uContent = "#EXTM3U\n"
+-            m3uContent += "#EXT-BYETUNES-PLAYLIST:name=\(playlist.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? playlist.name)\n"
++            m3uContent += "#EXT-BYETUNES-PLAYLIST:name=\(playlist.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? playlist.name)\n"
+ 
+             for song in songs {
+                 let filename = metadataByFilename.first(where: { $0.value.itemPid == song.itemPid })?.key ?? "\(song.title).m4a"
+-                let t = song.title.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+-                let a = song.artist.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+-                let al = song.album.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+-                let f = filename.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
++                let t = song.title.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
++                let a = song.artist.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
++                let al = song.album.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
++                let f = filename.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+                 m3uContent += "#EXT-BYETUNES-METADATA:title=\(t)&artist=\(a)&album=\(al)&durationMs=\(song.durationMs)&fileSize=\(song.fileSize)&remoteFilename=\(f)\n"
+ 
+                 let durationInSeconds = song.durationMs / 1000
+@@ -2830,6 +2923,7 @@
+     }
+ 
+     private func commitStagedMediaLibrary(localDbURL: URL) -> Bool {
++        guard validLibrary(localDbURL) else { return false }
+         let tempDBPath = "/iTunes_Control/iTunes/MediaLibrary.sqlitedb.\(UUID().uuidString).temp"
+ 
+         let semUpload = DispatchSemaphore(value: 0)
+@@ -3028,6 +3122,13 @@
+         let names = Set((0..<count).compactMap { index in list[index].map { String(cString: $0) } })
+         func exists(_ path: String) -> Bool { names.contains((path as NSString).lastPathComponent) }
+         guard exists(tempDBPath) else { return false }
++        let verification = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".db")
++        defer { try? FileManager.default.removeItem(at: verification) }
++        guard copyRemoteFileToLocal(afc: afc, remotePath: tempDBPath, localURL: verification) == 1,
++              validLibrary(verification) else {
++            Logger.shared.log("[Library] Staged readback failed. Original database retained.")
++            return false
++        }
+         func move(_ from: String, _ to: String) -> Bool {
+             if let error = afc_rename_path(afc, from, to) {
+                 idevice_error_free(error)
+@@ -3078,7 +3179,8 @@
+         return "\(hashString.prefix(2))/\(hashString.dropFirst(2))"
+     }
+ 
+-    func applyPlaylistEdits(actions: [PlaylistAction], completion: @escaping (Bool, String) -> Void) {
++    func applyPlaylistEdits(actions: [PlaylistAction], completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         guard let staged = stageCurrentMediaLibraryForMutation(label: "playlist_edit") else {
+             completion(false, "Failed to pull database from device.")
+             return
+@@ -3638,7 +3740,8 @@
+         }
+     }
+ 
+-    func deleteExportableSong(_ song: ExportableSongInfo, completion: @escaping (Bool, String) -> Void) {
++    func deleteExportableSong(_ song: ExportableSongInfo, completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         DispatchQueue.global(qos: .userInitiated).async {
+             guard self.ensureActiveTransport(reason: "deleting a song from the device library") else {
+                 completion(false, "Device connection unavailable.")
+@@ -3696,6 +3799,24 @@
+                 return
+             }
+ 
++            let folder = URL.applicationSupportDirectory.appendingPathComponent("MusicTrash")
++            let filename = UUID().uuidString + "_" + (song.remoteFilename as NSString).lastPathComponent
++            let saved = folder.appendingPathComponent(filename)
++            do { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
++            catch { completion(false, "Could not prepare trash."); return }
++            let copied = DispatchSemaphore(value: 0)
++            var recoverable = false
++            self.downloadFileFromDevice(remotePath: remotePath, localURL: saved) { ok in
++                recoverable = ok
++                copied.signal()
++            }
++            copied.wait()
++            guard recoverable, let bytes = try? saved.resourceValues(forKeys: [.fileSizeKey]).fileSize,
++                  bytes > 0, song.fileSize <= 0 || Int64(bytes) == Int64(song.fileSize) else {
++                try? FileManager.default.removeItem(at: saved)
++                completion(false, "Could not verify trash copy. Song retained.")
++                return
++            }
+             guard self.commitStagedMediaLibrary(localDbURL: context.dbURL) else {
+                 completion(false, "Failed to upload the updated device library.")
+                 return
+@@ -3714,15 +3835,16 @@
+                 return
+             }
+ 
+-            completion(true, "Deleted \(song.title).")
++            completion(true, "Moved \(song.title) to Music tools › Trash.")
+         }
+     }
+ 
+     func updateExportableSongMetadata(
+         original: ExportableSongInfo,
+         updatedSong: SongMetadata,
+-        completion: @escaping (Bool, String) -> Void
++        completion callback: @escaping (Bool, String) -> Void
+     ) {
++        guard let completion = reserveLibrary(callback) else { return }
+         DispatchQueue.global(qos: .userInitiated).async {
+             guard self.ensureActiveTransport(reason: "editing song metadata on the device") else {
+                 completion(false, "Device connection unavailable.")
+@@ -4121,8 +4243,9 @@
+         year: Int,
+         artworkData: Data?,
+         explicitRating: Int?,
+-        completion: @escaping (Bool, String) -> Void
++        completion callback: @escaping (Bool, String) -> Void
+     ) {
++        guard let completion = reserveLibrary(callback) else { return }
+         guard !originals.isEmpty else {
+             completion(false, "No songs to update.")
+             return
+@@ -4511,7 +4634,8 @@
+         }
+     }
+ 
+-    func repairIOS26ArtworkColors(progress: @escaping (String) -> Void, completion: @escaping (Bool, String) -> Void) {
++    func repairIOS26ArtworkColors(progress: @escaping (String) -> Void, completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         guard supportsIOS26ArtworkRepair else {
+             completion(false, "This repair is only needed on iOS 26.4 or newer.")
+             return
+@@ -4544,7 +4668,8 @@
+         }
+     }
+ 
+-    func repairExperimentalAlbumArtworkPointers(progress: @escaping (String) -> Void, completion: @escaping (Bool, String) -> Void) {
++    func repairExperimentalAlbumArtworkPointers(progress: @escaping (String) -> Void, completion callback: @escaping (Bool, String) -> Void) {
++        guard let completion = reserveLibrary(callback) else { return }
+         guard hasValidExpectedPairingFile else {
+             completion(false, "Pair this iPhone first.")
+             return
+@@ -5786,6 +5911,7 @@
+             )
+ 
+             for upload in chunk {
++                MusicPause.shared.waitIfRequested()
+                 group.enter()
+                 throttle.wait()
+ 
+@@ -5938,7 +6064,8 @@
+             }
+         }
+ 
+-        guard let data = try? Data(contentsOf: localURL) else {
++        if remotePath.contains("MediaLibrary.sqlitedb."), remotePath.hasSuffix(".temp"), !validLibrary(localURL) { return false }
++        guard let data = try? Data(contentsOf: localURL, options: .mappedIfSafe) else {
+             Logger.shared.log("[DeviceManager] ERROR: Could not read file data")
+             return false
+         }
+@@ -6006,10 +6133,14 @@
+         }
+ 
+         let writeErr: IdeviceErrorCode = data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+-            guard let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+-                return nil
+-            }
+-            return afc_file_write(fileHandle, base, data.count)
++            guard let base = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
++            var offset = 0
++            while offset < data.count {
++                let count = min(512 * 1024, data.count - offset)
++                if let error = afc_file_write(fileHandle, base.advanced(by: offset), count) { return error }
++                offset += count
++            }
++            return nil
+         }
+ 
+         afc_file_close(fileHandle)
+@@ -6190,14 +6321,44 @@
+ 
+     private let transferGate = MP3TransferGate()
+ 
++    func dailyBackupIfNeeded(finished: @escaping (Bool) -> Void = { _ in }) {
++        let defaults = UserDefaults.standard
++        guard heartbeatReady, defaults.bool(forKey: "dailyMusicBackup"), !transferGate.busy else { finished(false); return }
++        if let last = defaults.object(forKey: "lastDailyMusicBackup") as? Date, Calendar.current.isDateInToday(last) { finished(true); return }
++        createDatabaseSnapshot(forceDbOnly: true) { ok, message in
++            if ok { defaults.set(Date(), forKey: "lastDailyMusicBackup") }
++            else { Logger.shared.log("[Backup] " + message) }
++            finished(ok)
++        }
++    }
++
++    private func protectImport(_ completion: @escaping (Bool) -> Void, run: @escaping () -> Void) {
++        guard UserDefaults.standard.bool(forKey: "protectImports") else { run(); return }
++        makeSnapshot(forceFullBackup: true) { ok, message in
++            guard ok, let range = message.range(of: "snapshot_") else { completion(false); return }
++            let name = String(message[range.lowerBound...])
++            UserDefaults.standard.set(name, forKey: "beforeMusicImport")
++            run()
++        }
++    }
++
+     func injectSongs(songs: [SongMetadata], progress: @escaping (String) -> Void, completion callback: @escaping (Bool) -> Void) {
+-        guard let completion = transferGate.begin(callback) else {
++        guard let completion = transferGate.begin({ ok in
++            MusicPause.shared.resume()
++            callback(ok)
++        }) else {
+             progress("Another transfer is in progress. Please retry once it finishes.")
+             callback(false)
+             return
+         }
+         Logger.shared.log("[DeviceManager] injectSongs called with \(songs.count) songs")
+ 
++        protectImport(completion) {
++            self.performInjectSongs(songs: songs, progress: progress, completion: completion)
++        }
++    }
++
++    private func performInjectSongs(songs: [SongMetadata], progress: @escaping (String) -> Void, completion: @escaping (Bool) -> Void) {
+         DispatchQueue.global(qos: .userInitiated).async {
+             var validSongs: [SongMetadata] = []
+             let isBatch = songs.count > 1
+@@ -6446,7 +6607,7 @@
+                 }
+             } else {
+                 for (_, song) in toUpload {
+-                    progress("Uploading \(uploadedCount + 1)/\(toUpload.count): \(song.title)")
++                    MusicPause.shared.waitIfRequested()
+                     let remotePath = "\(musicDir)/\(song.remoteFilename)"
+                     guard self.uploadFileToDeviceWithReconnect(localURL: song.localURL, remotePath: remotePath, afc: &afc, verify: false) else {
+                         Logger.shared.log("[DeviceManager] ERROR: Failed to upload \(song.title)")
+@@ -6454,6 +6615,7 @@
+                         return
+                     }
+                     uploadedCount += 1
++                    progress("Uploading \(uploadedCount)/\(toUpload.count)")
+                 }
+             }
+ 
+@@ -6571,13 +6733,22 @@
+     
+     
+     func injectSongsAsPlaylist(songs: [SongMetadata], playlistName: String? = nil, targetPlaylistPid: Int64? = nil, progress: @escaping (String) -> Void, completion callback: @escaping (Bool) -> Void) {
+-        guard let completion = transferGate.begin(callback) else {
++        guard let completion = transferGate.begin({ ok in
++            MusicPause.shared.resume()
++            callback(ok)
++        }) else {
+             progress("Another transfer is in progress. Please retry once it finishes.")
+             callback(false)
+             return
+         }
+         Logger.shared.log("[DeviceManager] injectSongsAsPlaylist called with \(songs.count) songs, playlist: '\(playlistName ?? "Existing")'")
+         
++        protectImport(completion) {
++            self.performInjectSongsAsPlaylist(songs: songs, playlistName: playlistName, targetPlaylistPid: targetPlaylistPid, progress: progress, completion: completion)
++        }
++    }
++
++    private func performInjectSongsAsPlaylist(songs: [SongMetadata], playlistName: String? = nil, targetPlaylistPid: Int64? = nil, progress: @escaping (String) -> Void, completion: @escaping (Bool) -> Void) {
+         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+             var validSongs: [SongMetadata] = []
+             for var song in songs {
+@@ -6771,7 +6942,7 @@
+                 }
+             } else {
+                 for (index, song) in songsToUpload.enumerated() {
+-                    progress("Uploading \(index + 1)/\(songsToUpload.count): \(song.title)")
++                    MusicPause.shared.waitIfRequested()
+ 
+                     let semaphore = DispatchSemaphore(value: 0)
+                     var uploadSuccess = false
+@@ -6789,6 +6960,7 @@
+                         return
+                     }
+                     uploadedCount += 1
++                    progress("Uploading \(uploadedCount)/\(songsToUpload.count)")
+                 }
+             }
+             
+@@ -6967,7 +7139,10 @@
+     
+     
+     func injectRingtones(ringtones: [SongMetadata], progress: @escaping (String) -> Void, completion callback: @escaping (Bool) -> Void) {
+-        guard let completion = transferGate.begin(callback) else {
++        guard let completion = transferGate.begin({ ok in
++            MusicPause.shared.resume()
++            callback(ok)
++        }) else {
+             progress("Another transfer is in progress. Please retry once it finishes.")
+             callback(false)
+             return
+--- a/MusicManager.xcodeproj/project.pbxproj
++++ b/MusicManager.xcodeproj/project.pbxproj
+@@ -507,7 +507,7 @@
+ 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 15;
++				CURRENT_PROJECT_VERSION = 16;
+ 				DEVELOPMENT_TEAM = KGUDPSN289;
+ 				ENABLE_PREVIEWS = YES;
+ 				EXECUTABLE_PREFIX = "";
+@@ -531,7 +531,7 @@
+ 					"$(inherited)",
+ 					"$(PROJECT_DIR)/MusicManager",
+ 				);
+-				MARKETING_VERSION = 2.5.2;
++				MARKETING_VERSION = 2.6.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.nightvibes33.mp3skull;
+ 				PRODUCT_NAME = "MP3 Skull";
+ 				PROVISIONING_PROFILE_SPECIFIER = "";
+@@ -557,7 +557,7 @@
+ 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+ 				CODE_SIGN_IDENTITY = "Apple Development";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 15;
++				CURRENT_PROJECT_VERSION = 16;
+ 				DEVELOPMENT_TEAM = KGUDPSN289;
+ 				ENABLE_PREVIEWS = YES;
+ 				EXECUTABLE_PREFIX = "";
+@@ -581,7 +581,7 @@
+ 					"$(inherited)",
+ 					"$(PROJECT_DIR)/MusicManager",
+ 				);
+-				MARKETING_VERSION = 2.5.2;
++				MARKETING_VERSION = 2.6.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.nightvibes33.mp3skull;
+ 				PRODUCT_NAME = "MP3 Skull";
+ 				PROVISIONING_PROFILE_SPECIFIER = "";
+@@ -605,11 +605,11 @@
+ 			buildSettings = {
+ 				BUNDLE_LOADER = "$(TEST_HOST)";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 15;
++				CURRENT_PROJECT_VERSION = 16;
+ 				DEVELOPMENT_TEAM = KGUDPSN289;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+-				MARKETING_VERSION = 2.5.2;
++				MARKETING_VERSION = 2.6.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.nightvibes33.mp3skullTests;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+@@ -627,11 +627,11 @@
+ 			buildSettings = {
+ 				BUNDLE_LOADER = "$(TEST_HOST)";
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 15;
++				CURRENT_PROJECT_VERSION = 16;
+ 				DEVELOPMENT_TEAM = KGUDPSN289;
+ 				GENERATE_INFOPLIST_FILE = YES;
+ 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+-				MARKETING_VERSION = 2.5.2;
++				MARKETING_VERSION = 2.6.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.nightvibes33.mp3skullTests;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+@@ -648,10 +648,10 @@
+ 			isa = XCBuildConfiguration;
+ 			buildSettings = {
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 15;
++				CURRENT_PROJECT_VERSION = 16;
+ 				DEVELOPMENT_TEAM = KGUDPSN289;
+ 				GENERATE_INFOPLIST_FILE = YES;
+-				MARKETING_VERSION = 2.5.2;
++				MARKETING_VERSION = 2.6.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.nightvibes33.mp3skullUITests;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+@@ -668,10 +668,10 @@
+ 			isa = XCBuildConfiguration;
+ 			buildSettings = {
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 15;
++				CURRENT_PROJECT_VERSION = 16;
+ 				DEVELOPMENT_TEAM = KGUDPSN289;
+ 				GENERATE_INFOPLIST_FILE = YES;
+-				MARKETING_VERSION = 2.5.2;
++				MARKETING_VERSION = 2.6.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.nightvibes33.mp3skullUITests;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+@@ -689,7 +689,7 @@
+ 			buildSettings = {
+ 				APPLICATION_EXTENSION_API_ONLY = YES;
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 15;
++				CURRENT_PROJECT_VERSION = 16;
+ 				DEVELOPMENT_TEAM = KGUDPSN289;
+ 				GENERATE_INFOPLIST_FILE = NO;
+ 				INFOPLIST_FILE = MusicManagerLiveActivity/Info.plist;
+@@ -699,7 +699,7 @@
+ 					"@executable_path/Frameworks",
+ 					"@executable_path/../../Frameworks",
+ 				);
+-				MARKETING_VERSION = 2.5.2;
++				MARKETING_VERSION = 2.6.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.nightvibes33.mp3skull.DownloadActivityExtension;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SKIP_INSTALL = YES;
+@@ -718,7 +718,7 @@
+ 			buildSettings = {
+ 				APPLICATION_EXTENSION_API_ONLY = YES;
+ 				CODE_SIGN_STYLE = Automatic;
+-				CURRENT_PROJECT_VERSION = 15;
++				CURRENT_PROJECT_VERSION = 16;
+ 				DEVELOPMENT_TEAM = KGUDPSN289;
+ 				GENERATE_INFOPLIST_FILE = NO;
+ 				INFOPLIST_FILE = MusicManagerLiveActivity/Info.plist;
+@@ -728,7 +728,7 @@
+ 					"@executable_path/Frameworks",
+ 					"@executable_path/../../Frameworks",
+ 				);
+-				MARKETING_VERSION = 2.5.2;
++				MARKETING_VERSION = 2.6.0;
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.nightvibes33.mp3skull.DownloadActivityExtension;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SKIP_INSTALL = YES;
+--- a/MusicManagerUITests/MusicManagerUITests.swift
++++ b/MusicManagerUITests/MusicManagerUITests.swift
+@@ -13,10 +13,42 @@
+     }
+ 
+     @MainActor
+-    func testExample() throws {
++    func testOfflineQueueAndTools() throws {
+         let app = XCUIApplication()
++        app.launchArguments += ["-tutorialComplete", "YES"]
+         app.launch()
++        if app.buttons["Prepare music offline"].waitForExistence(timeout: 6) {
++            app.buttons["Prepare music offline"].tap()
++        }
++        let tools = app.buttons["Music tools"]
++        XCTAssertTrue(tools.waitForExistence(timeout: 10))
++        tools.tap()
++        XCTAssertTrue(app.switches["Use local tags on import"].waitForExistence(timeout: 4))
++        XCTAssertTrue(app.buttons["Check device library"].exists)
++        app.buttons["Done"].tap()
++        XCTAssertTrue(app.buttons["Add Songs"].waitForExistence(timeout: 4))
++        app.buttons["Add Songs"].tap()
++        XCTAssertTrue(app.buttons["Cancel"].waitForExistence(timeout: 5))
++        app.buttons["Cancel"].tap()
++        XCTAssertTrue(tools.waitForExistence(timeout: 4))
+ 
++    }
++
++    @MainActor
++    func testOfflineSettingsSurviveRelaunch() throws {
++        let app = XCUIApplication()
++        app.launchArguments += ["-tutorialComplete", "YES"]
++        for _ in 0..<2 {
++            app.launch()
++            if app.buttons["Prepare music offline"].waitForExistence(timeout: 5) {
++                app.buttons["Prepare music offline"].tap()
++            }
++            XCTAssertTrue(app.buttons["Music tools"].waitForExistence(timeout: 8))
++            app.buttons["Music tools"].tap()
++            XCTAssertTrue(app.switches["Daily database backup"].waitForExistence(timeout: 3))
++            XCTAssertTrue(app.switches["Full backup before imports"].exists)
++            app.terminate()
++        }
+     }
+ 
+     @MainActor
+--- a/MusicManagerTests/MusicManagerTests.swift
++++ b/MusicManagerTests/MusicManagerTests.swift
+@@ -1,10 +1,44 @@
+-
+ import Testing
+-@testable import MusicManager
++import Foundation
++@testable import MP3_Skull
+ 
+ struct MusicManagerTests {
+-
+-    @Test func example() async throws {
++    @Test func unrelatedRecordings() {
++        #expect(TrackPolicy.score("Fresh Air (Bel-Air)", "Juice WRLD", 180000, "Ransom (Remix)", "Juice WRLD", 180000) == 0)
++        #expect(TrackPolicy.score("Song", "Artist", 180000, "Song", "Artist", 200000) == 0)
+     }
+-
++    @Test func retainedQueue() async throws {
++        let file = MP3Import.queueDirectory.appendingPathComponent(UUID().uuidString + "_track.mp3")
++        #expect(MP3Import.ownsCopy(file))
++        #expect(!MP3Import.ownsCopy(URL.documentsDirectory.appendingPathComponent("track.mp3")))
++    }
++    @Test func partialActivationRollsBack() {
++        var files = Set(["db", "db-wal", "temp"])
++        let result = MP3Import.activate(staged: "temp", live: "db", sidecars: ["db-wal"], move: { from, to in
++            guard from != "temp", files.remove(from) != nil else { return false }
++            files.insert(to)
++            return true
++        }, remove: { _ in })
++        #expect(!result)
++        #expect(files == Set(["db", "db-wal", "temp"]))
++    }
++    @Test func queueDecoderRejectsBrokenIndex() throws {
++        let malformed = try PropertyListSerialization.data(fromPropertyList: ["keys": ["../other"]], format: .binary, options: 0)
++        #expect(throws: (any Error).self) { try QueuePersistenceStore.decodeRows(malformed) }
++        #expect(throws: (any Error).self) { try QueuePersistenceStore.decodeRows(Data([1, 2])) }
++    }
++    @Test @MainActor func legacyQueueMigration() throws {
++        let track = SongMetadata(localURL: URL.documentsDirectory.appendingPathComponent("song.mp3"), title: "R&B", artist: "Artist", album: "Album", genre: "Soul", year: 2026, durationMs: 2000, fileSize: 100, remoteFilename: "file.mp3", artworkData: Data([1, 2, 3]))
++        let rows = [PersistedSong(song: track)]
++        let bytes = try PropertyListEncoder().encode(rows)
++        let restored = try QueuePersistenceStore.decodeRows(bytes)
++        #expect(restored == rows)
++    }
++    @Test func artworkAndPlaylistEscaping() {
++        for title in ["Björk", "A&B", "100% + ="] {
++            let value = title.addingPercentEncoding(withAllowedCharacters: .alphanumerics)
++            #expect(value?.removingPercentEncoding == title)
++            #expect(value?.contains("&") == false)
++        }
++    }
+ }
+--- a/MusicManagerLiveActivity/DownloadLiveActivityWidget.swift
++++ b/MusicManagerLiveActivity/DownloadLiveActivityWidget.swift
+@@ -16,6 +16,7 @@
+ }
+ 
+ private func headline(for state: DownloadLiveActivityAttributes.ContentState) -> String {
++    if state.queueText.hasPrefix("Import ") { return state.queueText }
+     if let first = state.items.first {
+         return state.items.count > 1 ? "\(first.trackName) +\(state.items.count - 1) more" : first.trackName
+     }

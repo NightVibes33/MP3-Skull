@@ -17,6 +17,9 @@ cp ByeTunesMetadataCompat.swift ByeTunesDownloadParityCompat.swift ByeTunesOnDev
 python3 standalone.py
 cp MP3Import.swift ByeTunes/MusicManager/
 python3 scripts/repair-runtime.py
+git -C ByeTunes apply --whitespace=nowarn ../studio/library.patch
+cp studio/*.swift ByeTunes/MusicManager/
+cat studio/TrackPolicy.swift studio/test-policy.txt | swift -swift-version 5 -
 cat MP3Import.swift scripts/test-import.swift | swift -swift-version 5 -
 xcrun swiftc -frontend -parse ByeTunes/MusicManager/*.swift
 bash scripts/build-pairing-runtime.sh
